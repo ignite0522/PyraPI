@@ -2,6 +2,8 @@
 
 **PyraPI = Pyramid + Pi**：给每个场景放一个 [Pi](https://pi.dev) 编码智能体，用提示词、工具脚本和一块共享黑板约束它，按"倒三角"从几十万条多源日志里找出 APT 攻击链的原始记录。
 
+![PyraPI 架构图](docs/architecture.png)
+
 DataCon2026 APT 日志分析赛道：输入是每个场景的 `Label_Index.json` 和 `data/`，输出 `predict.json`（`ta_physical_ids`、`physical_id_set`）。限制：60 分钟，3 元模型费用，运行时不能联网（只能访问注入的模型网关）。
 
 ## 一、为什么是倒三角
