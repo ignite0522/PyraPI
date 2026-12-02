@@ -1,3 +1,3 @@
-"""选手提交程序包。请保留包名和 runner 模块入口。"""
+"""PyraPI submission package (entry: python3 -m submission_agent.runner)."""
 
-__version__ = "0.2.0"
+__version__ = "1.5.0"

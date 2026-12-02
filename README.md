@@ -1,100 +1,91 @@
-# PyraPI 架构说明
+# PyraPI
 
-**PyraPI = Pyramid + Pi**，指一个倒金字塔流程。第一层用宽规则捞尽量多的候选，提高命中攻击记录的数量；后面每一轮收窄范围、剔除误报，提高精度；最后由确定性引擎生成答案。
+**PyraPI = Pyramid + Pi**：给每个场景放一个 [Pi](https://pi.dev) 编码智能体，用提示词、工具脚本和一块共享黑板约束它，按"倒三角"从几十万条多源日志里找出 APT 攻击链的原始记录。
 
-![PyraPI 系统架构图](docs/architecture.png)
+DataCon2026 APT 日志分析赛道：输入是每个场景的 `Label_Index.json` 和 `data/`，输出 `predict.json`（`ta_physical_ids`、`physical_id_set`）。限制：60 分钟，3 元模型费用，运行时不能联网（只能访问注入的模型网关）。
 
-## 一、为什么要设计成金字塔
+## 一、为什么是倒三角
 
-预算是硬约束。3 元大约能买 deepseek 150 万个输入 token，相当于约 5MB 文本，而一个场景的原始日志就有 200–350MB。让模型把日志读一遍，费用会超出预算几十倍。
-
-所以分工是：
-- **读全量日志、执行规则**：交给确定性引擎，不花模型费；
-- **判断、写规则、核对记录**：交给 Pi，它只看压缩后的小样本和命中结果。
-
-## 二、四个组成部分
-
-### 1. 确定性引擎（`agent.py`）：执行器和保底
-
-- **解析**：按 `Label_Index.json` 逐条定位记录。eCAR 和 Zeek 取第 N 行，XML 取第 N 个 `<Event>`，syslog 和 Web 日志按行解析，bash_history 按 `#时间戳` 分组。
-- **进程图**：用 eCAR 的 `PROCESS/CREATE` 建立 `(host, pid) → ppid` 父子关系，再对每棵子树打可疑分。加分特征包括：可写目录下的可执行文件、`copy /y` 到系统目录、脚本落地、非系统目录的 DLL 旁加载、稀有 Linux 二进制、指向 `CN=IP` 自签证书的外联，以及多个日志源相互印证。
-- **选证据**：按进程生命周期窗口、登录锚点（关联 4624 和 syslog）、Zeek `uid→conn_uids→fuid` 链，在各个日志源里收集同一个攻击动作的记录。
-- **TA 映射**：每个战术选 3 个证据。
-- **规则接口**：可以接收 Pi 写的 `rules.json`，字段包括可疑和正常模式、易劫持 DLL、稀有阈值、战术提示，以及 `record_patterns`（直接匹配 web/dns/conn/file/cmd 记录，用来覆盖没有进程树的攻击）。
-
-### 2. Pi 智能体（`pi_agent.py`）：规则作者兼检查员
-
-每个场景有一个独立的 [Pi](https://pi.dev) 会话。工作区内容如下：
-
-| 文件或工具 | 作用 |
-|---|---|
-| `data/` | 原始日志，只读软链 |
-| `digest.txt` | 引擎预筛的可疑子树、正常样本，以及外联、落地、稀有进程、Web/DNS 等异常样本 |
-| `candidates.txt` | 候选池（见第三节） |
-| `GUIDE.md` / `FIELDS.md` / `LAYOUT.md` | 规则写法、字段速查、本场景的文件布局 |
-| `./apply rules.json` | 用规则跑全量日志，列出每条命中记录，带 `[filepath:linenumber]` |
-| `./apply_all rules.json` | 显示"内置 ∪ Pi 规则 ∪ keep − drops"的并集，并标注每条的来源 |
-| `./show <ID>` | 读某条记录的原文 |
-| `./overview` / `./timeline` / `./pidtree` | 场景概览、单主机时间线、进程子树 |
-
-Pi 用 `read / grep / bash / write / edit` 自己探索，产出三样东西：
-- `rules.json`：规则；
-- `keep.json`：确认是攻击的记录 ID；
-- `drops.json`：确认是正常活动的记录 ID。
-
-Pi 不直接写答案。最终 ID 全部由引擎生成，所以不会出现编造的 ID。
-
-### 3. 编排层（`runner.py`）：多轮流程和安全阀
-
-负责基线先行、场景并行、多轮会话调度、规则银行与跨场复核、合并与各类回退（见第四到第七节）。
-
-### 4. 降级后端（`llm.py`）
-
-如果 Pi 二进制不可用，改用直接调 API 的方式写规则、自检并修订。如果这一路也不可用，就只用纯规则。
-
-## 三、候选池（第一轮的召回入口）
-
-`build_candidates` 独立扫描全量日志，**不经过内置规则的子树筛选**：
-- **70% 是信号排序**：可写目录的可执行文件、payload 落地、非系统模块、外联、可疑 Web 请求（SQLi/路径穿越/webshell）、长子域名 DNS、LSASS 访问、登录等，按可疑度累加打分；
-- **30% 是长尾样本**：从没命中任何信号的记录里，按主机和事件类型轮转抽样，让没见过的攻击形态也有机会进候选；
-- 排序池最多 600 条，第一轮展示 220 条（glm）或 160 条（deepseek）。后续轮次从池里继续取还没核实的，所以候选数量不是固定死的。
-
-## 四、单场景的执行过程
+一个场景有 20 万到 40 万条日志（几百 MB），模型不可能读一遍。所以**原始日志永远不进模型上下文**，进上下文的只有脚本算出来的统计摘要，每一层都比上一层窄：
 
 ```
-第1轮 recall     候选 220 条 → 写宽规则；攻击写 keep，正常写 drops
-第2–3轮 refine   只给"未核实"的前 60 条（已在 keep/drops 中的不再看）
-                 收紧规则、补充正常模式；某一轮没有新判定就提前结束
-第4轮 precision  ./apply_all 查看最终并集 → 逐条 ./show 核对 → 误报写进 drops
-第5轮 cross      复核其他场景规则在本场的命中（见下一节）
+第 1 层  全量       ~30 万条     Pi 一条都不直接看
+           │  hunt.py novel / 宽规则：脚本扫全量，只返回统计和长尾
+第 2 层  宽召回     万级          按聚合键分组（主机|父>子、目的IP:端口…）
+           │  看长尾 label、短时突发 label，peek 抽读一小部分
+第 3 层  收窄       百级          围绕可疑点按 主机 + 时间窗 + 进程树 追溯
+           │
+第 4 层  精确       几十条        逐条核对，收齐同一动作的多源重复记录
+           │
+第 5 层  答案       由 Pi 自己决定交多少条（不知道标准答案有多少）
 ```
 
-- **同一会话**：每轮都起一个新的 `pi` 进程，但用同一个 `--session-id` 和同一个工作区，所以上下文是连续的。
-- **轮次**：glm-5.3-flash 跑 4 轮（加 cross 共 5 轮），deepseek 跑 3 轮（加 cross 共 4 轮）。
-- **计费**：Pi 返回的 usage 是会话累计值，按差值计费，避免重复计算。
+每次工具调用都会把整段上下文重新发给模型计费，所以输出越小越便宜：`hunt.py` 的输出被强制截断到约 4000 字符，规则写得再宽也不会多花钱。
 
-## 五、跨场景规则银行
+## 二、整体流程
 
-1. 所有场景第一遍跑完后，收集各场的 `rules.json`，只保留可迁移的字段：可疑镜像/命令行模式、易劫持 DLL、`record_patterns`。**正常模式不共享**，避免把别的场景的"正常"套到本场，误删攻击记录。
-2. 跨场匹配：把其他场景的规则套到本场执行，每场最多 50 条命中。这一步只花 CPU，没有模型费用。
-3. 跨场复核：在本场原来的 Pi 会话里追加一轮，由 Pi 对这些命中逐条核对，再写入 keep 或 drops。
+```
+runner.py
+ ├─ 每个场景先写空的 predict.json
+ ├─ BlackboardAgents（session.py）：每个场景一个全新的 Pi，默认 4 个并行
+ │    工作区：scenes/<场景>/（只读软链）、TASK.md、hunt.py、logkit.py、check.py、FIELDS.md
+ │            shared/BLACKBOARD.md、shared/tools/（所有场景共享）
+ │    监控（每秒）：答案同步、单场超时、卡死命令看门狗、花费记账
+ │    结束：notes.md 前 400 字追加到黑板
+ └─ 全部结束或到时间安全线后写 done.txt
+```
 
-## 六、`runner` 主流程
+### 1. Pi 在一个场景里做什么（`workspace/TASK.md`）
 
-![PyraPI 执行流程图](docs/execution.png)
+1. 读黑板：前面场景留下的攻击手法、有效规则、诱饵。
+2. 跑 `hunt.py novel` 拿线索："攻击者带进环境的新东西"。
+3. 自己写规则（`match(fp, raw, f)`，`f` 是已解析的规范字段），label 用聚合键，用 `hunt.py run` 看统计、长尾和时间跨度。
+4. 用判别表区分真攻击和"像攻击的诱饵"：
 
-## 七、健壮性和成本控制
+   | 判据 | 真攻击 | 诱饵/背景 |
+   |---|---|---|
+   | 新东西 | 引入新文件/新程序/新外部地址 | 只用系统自带工具 |
+   | 时间分布 | 一次性短时突发 | 跨多天、多个小时段反复出现 |
+   | 因果链 | 落地 → 执行/加载 → 外联/持久化 | 零散独立的命令 |
+   | 普遍性 | 一两台主机、一个账号 | 多台主机、多个账号 |
 
-| 机制 | 默认值 |
+5. 锁定攻击链后收齐两类记录：同一次登录的各源记录（4624、eCAR USER_SESSION、syslog），以及每个动作在 eCAR / Sysmon / Security / Zeek 里的重复记录；立刻写第一版答案并用 `check.py` 校验。
+6. 用剩余时间查漏，每次改完覆盖写答案（最后一次合法写入为准）。
+7. 写 4 行黑板摘要 `notes.md`（攻击 / 有效 / 诱饵 / 教训），好用的规则复制到 `shared/tools/`。
+
+### 2. 工具（`workspace/`）
+
+| 工具 | 作用 |
 |---|---|
-| 单场 Pi 超时 | 420 秒，超时会杀整个进程组，但保留已经写好的规则 |
-| Pi 阶段总截止 | 46 分钟，给基线和合并留出缓冲 |
-| 费用熔断 | 2.6 元 |
-| 并发 | 6 个场景 |
-| 不泄露路径 | Pi 子进程环境里删掉 `ANSWER_PATH` 和 `DATA_PATH` |
-| 最坏情况 | Pi 完全失效时，每场仍有确定性基线答案 |
+| `hunt.py novel <场景>` | 线索：新建后被执行/加载的文件、全场景只执行 1~2 次且只在一台主机出现的程序、无 DNS/SNI 的直连外部 IP、自签名 `CN=<IP>` 证书 |
+| `hunt.py run <场景> <rule.py>` | 跑规则：命中落盘，屏幕只显示最多的 label、长尾 label、短时突发 label、时间跨度，并对太粗的 label / 解析失败 / 规则异常给出警告 |
+| `hunt.py peek / ids / seed` | 抽读命中集的一部分 / 导出记录 ID / 把答案文件变成命中集复查 |
+| `logkit.py` | 按评分器的编号规则定位记录；`fields()` 把 eCAR、Security、Sysmon、Zeek、syslog、Web、bash_history 解析成统一字段；`brief()` 一行精简视图 |
+| `check.py` | 校验答案格式和 ID 是否都在索引里 |
+| `FIELDS.md` | 各日志源字段速查 |
 
-## 运行
+### 3. 黑板
+
+每个场景用全新的 Pi（上下文小、便宜），经验只通过文件在场景间流动：
+- `shared/BLACKBOARD.md`：每个场景结束后追加 4 行摘要（每场最多 400 字，总长 6000 字滚动）；
+- `shared/tools/`：可直接复用的规则，后面的场景用 `hunt.py run <场景> shared/tools/xxx.py` 跑。
+
+摘要的"诱饵"一行很重要：数据里有专门设计的运维诱饵链，前面场景踩过的坑可以让后面的场景少走弯路。
+
+### 4. 编排层的保护
+
+| 机制 | 默认 |
+|---|---|
+| 并行 | `PI_WORKERS=4` |
+| 单场时间 | 剩余时间按待跑场景平分，最多 15 分钟，超时杀进程组，已写答案保留 |
+| 总时间安全线 | `PI_DEADLINE_MIN=52` 分钟 |
+| 卡死命令 | Pi 的单条工具命令超过 150 秒即被杀 |
+| 答案同步 | 只同步合法答案：ID 全在索引里、非空、不超过 400 条 |
+| 花费 | 只记账（缓存命中按 `CACHE_PRICE_RATIO=0.1` 计），不设金额上限；提示词告诉 Pi 全部场景共用 3 元 |
+| 路径隔离 | Pi 子进程环境里删掉 `ANSWER_PATH`、`DATA_PATH` |
+| 模型 | 优先 DeepSeek V4.1-Flash（thinking=medium），其次 glm-5.3-flash 等 |
+
+## 三、运行
 
 容器入口：`python3 -m submission_agent.runner`，由平台注入 `DATA_PATH`、`ANSWER_PATH`、`OPENAI_BASE_URL`、`OPENAI_API_KEY`、`OPENAI_MODEL`（JSON 数组）。
 
@@ -102,8 +93,8 @@ Pi 不直接写答案。最终 ID 全部由引擎生成，所以不会出现编�
 docker build --platform linux/amd64 -t pyrapi:latest .
 ```
 
-镜像基于 `node:24-bookworm-slim`，构建期安装 Python 3 与 `@earendil-works/pi-coding-agent`；运行期不安装依赖，仅访问注入的模型网关。
+镜像基于 `node:24-bookworm-slim`，构建期安装 Python 3 与 `@earendil-works/pi-coding-agent@1.7.0`；运行期不安装任何依赖。
 
-可调参数：`USE_PI`、`PI_WORKERS`、`PI_ROUNDS`、`PI_SCENE_TIMEOUT`、`PI_DEADLINE_MIN`、`LLM_BUDGET_YUAN`、`CAND_LIMIT`、`CAND_POOL_LIMIT`、`CROSS_CAP`。
+可调参数：`USE_PI`、`PI_WORKERS`、`PI_DEADLINE_MIN`、`LLM_BUDGET_YUAN`、`CACHE_PRICE_RATIO`、`PI_BIN`。
 
 本仓库不包含比赛数据、标签或主办方提供的评分脚本与文档。

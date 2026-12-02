@@ -9,7 +9,7 @@ RUN sed -i 's|deb.debian.org|mirrors.aliyun.com|g' /etc/apt/sources.list.d/debia
 
 # Pi coding agent (runtime does not install anything)
 RUN npm config set registry https://registry.npmmirror.com \
- && npm install -g --ignore-scripts @earendil-works/pi-coding-agent \
+ && npm install -g --ignore-scripts @earendil-works/pi-coding-agent@1.7.0 \
  && npm cache clean --force
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
