@@ -4,7 +4,9 @@
 
 ![PyraPI 架构图](docs/architecture.png)
 
-DataCon2026 APT 日志分析赛道：输入是每个场景的 `Label_Index.json` 和 `data/`，输出 `predict.json`（`ta_physical_ids`、`physical_id_set`）。限制：60 分钟，3 元模型费用，运行时不能联网（只能访问注入的模型网关）。
+DataCon2026 APT 日志分析赛道：输入是每个场景的 `Label_Index.json` 和 `data/`，输出 `predict.json`（`ta_physical_ids`、`physical_id_set`）。限制：60 分钟，模型费用 A 榜 3 元 / B 榜 20 元，运行时不能联网（只能访问注入的模型网关）。
+
+**两轮狩猎**：每个场景跑两遍，都是全新的 Pi 会话。第一遍从零探索、锁定攻击链、交出答案；第二遍把第一遍的答案当作"另一位分析员的草稿"做对抗式复核，专门找漏掉的步骤、误报和错标的战术。先把全部场景的第一遍跑完，再开始第二遍，所以任何时刻每个场景都至少有一份答案；第二遍只会让答案变好或持平。
 
 ## 一、为什么是倒三角
 
@@ -28,16 +30,20 @@ DataCon2026 APT 日志分析赛道：输入是每个场景的 `Label_Index.json`
 
 ```
 runner.py
- ├─ 每个场景先写空的 predict.json
- ├─ BlackboardAgents（session.py）：每个场景一个全新的 Pi，默认 4 个并行
+ ├─ 每个场景先写空的 predict.json（任何场景都不会"无答案"）
+ ├─ BlackboardAgents（session.py）：两轮，每轮每个场景一个全新的 Pi
+ │    第一遍  从零狩猎（见下）→ 交出答案
+ │    第二遍  把第一遍答案当草稿做对抗复核（见下）
  │    工作区：scenes/<场景>/（只读软链）、TASK.md、hunt.py、logkit.py、check.py、FIELDS.md
- │            shared/BLACKBOARD.md、shared/tools/（所有场景共享）
+ │            shared/BLACKBOARD.md、shared/tools/（所有场景、两轮共享）
  │    监控（每秒）：答案同步、单场超时、卡死命令看门狗、花费记账
- │    结束：notes.md 前 400 字追加到黑板
+ │    结束：notes.md 前 400 字写入黑板（同场景的后一轮覆盖前一轮）
  └─ 全部结束或到时间安全线后写 done.txt
 ```
 
-### 1. Pi 在一个场景里做什么（`workspace/TASK.md`）
+并行默认 A 榜 4、B 榜 7。先把全部场景的第一遍跑完再开第二遍：第二遍没轮到、或中途被钱/时间切断的场景，保留第一遍答案。
+
+### 1. 第一遍：Pi 在一个场景里做什么（`workspace/TASK.md`）
 
 1. 读黑板：前面场景留下的攻击手法、有效规则、诱饵。
 2. 跑 `hunt.py novel` 拿线索："攻击者带进环境的新东西"。
@@ -55,7 +61,15 @@ runner.py
 6. 用剩余时间查漏，每次改完覆盖写答案（最后一次合法写入为准）。
 7. 写 4 行黑板摘要 `notes.md`（攻击 / 有效 / 诱饵 / 教训），好用的规则复制到 `shared/tools/`。
 
-### 2. 工具（`workspace/`）
+### 2. 第二遍：对抗式复核（`workspace/PASS2.md`）
+
+第二遍换一个全新的 Pi，它看不到第一遍的会话，只拿到第一遍的答案 `draft.json`。工作区里 `answers/<场景>.json` 已预置这份草稿的副本，Pi 在副本上改，每次写入都要求是完整答案——所以即便它中途被终止，也不会把第一遍的好答案弄丢。第一遍写过的规则保留在 `work/prev_rules/` 供直接复用。它的任务不是转述草稿，而是挑错：
+
+- **找漏**（最常见）：同一动作在其他日志源的重复记录、登录会话记录、`hunt.py novel` 里有而草稿没覆盖的维度；
+- **找误报和错标**：抽查草稿里的记录看上下文，跨多天/多主机的背景活动删掉，没有直接证据的战术去掉；
+- 核实后才增删，拿不准就保留。
+
+### 3. 工具（`workspace/`）
 
 | 工具 | 作用 |
 |---|---|
@@ -66,24 +80,24 @@ runner.py
 | `check.py` | 校验答案格式和 ID 是否都在索引里 |
 | `FIELDS.md` | 各日志源字段速查 |
 
-### 3. 黑板
+### 4. 黑板
 
 每个场景用全新的 Pi（上下文小、便宜），经验只通过文件在场景间流动：
-- `shared/BLACKBOARD.md`：每个场景结束后追加 4 行摘要（每场最多 400 字，总长 6000 字滚动）；
+- `shared/BLACKBOARD.md`：每场每轮结束后写入 4 行摘要（每场最多 400 字，总长 10000 字滚动；同场景后一轮覆盖前一轮）；
 - `shared/tools/`：可直接复用的规则，后面的场景用 `hunt.py run <场景> shared/tools/xxx.py` 跑。
 
 摘要的"诱饵"一行很重要：数据里有专门设计的运维诱饵链，前面场景踩过的坑可以让后面的场景少走弯路。
 
-### 4. 编排层的保护
+### 5. 编排层的保护
 
 | 机制 | 默认 |
 |---|---|
-| 并行 | `PI_WORKERS=4` |
-| 单场时间 | 剩余时间按待跑场景平分，最多 15 分钟，超时杀进程组，已写答案保留 |
+| 并行 | `PI_WORKERS`，默认 A 榜 4 / B 榜 7 |
+| 单场时间 | 每轮按场景数与并行数平分，第一遍≤7 分钟、第二遍≤8 分钟，超时杀进程组，已写答案保留 |
 | 总时间安全线 | `PI_DEADLINE_MIN=52` 分钟 |
 | 卡死命令 | Pi 的单条工具命令超过 150 秒即被杀 |
 | 答案同步 | 只同步合法答案：ID 全在索引里、非空、不超过 400 条 |
-| 花费 | 只记账（缓存命中按 `CACHE_PRICE_RATIO=0.1` 计），不设金额上限；提示词告诉 Pi 全部场景共用 3 元 |
+| 金额 | 自动识别 A 榜 3 元 / B 榜 20 元（`PLATFORM_LIMIT_YUAN` 可覆盖）；提示词把本轮额度告诉 Pi。记账只用于日志（缓存命中按 `CACHE_PRICE_RATIO=0.1` 计） |
 | 路径隔离 | Pi 子进程环境里删掉 `ANSWER_PATH`、`DATA_PATH` |
 | 模型 | 优先 DeepSeek V4.1-Flash（thinking=medium），其次 glm-5.3-flash 等 |
 
@@ -97,6 +111,6 @@ docker build --platform linux/amd64 -t pyrapi:latest .
 
 镜像基于 `node:24-bookworm-slim`，构建期安装 Python 3 与 `@earendil-works/pi-coding-agent@1.7.0`；运行期不安装任何依赖。
 
-可调参数：`USE_PI`、`PI_WORKERS`、`PI_DEADLINE_MIN`、`LLM_BUDGET_YUAN`、`CACHE_PRICE_RATIO`、`PI_BIN`。
+可调参数：`USE_PI`、`PI_WORKERS`、`PI_DEADLINE_MIN`、`PLATFORM_LIMIT_YUAN`、`CACHE_PRICE_RATIO`、`PI_BIN`。
 
 本仓库不包含比赛数据、标签或主办方提供的评分脚本与文档。

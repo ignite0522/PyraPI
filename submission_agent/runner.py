@@ -150,7 +150,7 @@ def main() -> int:
             agents = BlackboardAgents(OPENAI_BASE_URL, OPENAI_API_KEY, OPENAI_MODEL,
                                       budget_yuan=_env_float("LLM_BUDGET_YUAN", 1e9),   # no self-imposed money limit
                                       deadline=deadline,
-                                      workers=int(_env_float("PI_WORKERS", 4)),
+                                      workers=int(_env_float("PI_WORKERS", 4 if len(scenarios) <= 5 else 7)),
                                       on_answer=sync)
             if agents.available():
                 try:

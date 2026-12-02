@@ -56,7 +56,14 @@ try:
     CACHE_RATIO = min(1.0, max(0.0, float(os.environ.get("CACHE_PRICE_RATIO", "0.1"))))
 except ValueError:
     CACHE_RATIO = 0.1
-BLACKBOARD_CAP = 6000      # characters kept in the shared blackboard
+# Two passes per scene: explore fast, then let a FRESH agent review its answer
+# adversarially with the blackboard now holding every scene's lessons.
+PASSES = (
+    {"name": 1, "minutes": 7.0, "cap_frac": 0.55, "cap_max": 0.60},
+    {"name": 2, "minutes": 8.0, "cap_frac": 0.85, "cap_max": 0.90},
+)
+
+BLACKBOARD_CAP = 10000     # characters kept in the shared blackboard (21 scenes x ~400)
 NOTE_CAP = 400             # characters taken from one scene's notes.md
 
 
@@ -206,6 +213,9 @@ class BlackboardAgents:
         self.shared = None
         self.pending = 0
         self.n_scenes = 0
+        self.answers = {}          # scene -> latest valid answer (input of the next pass)
+        self.pass_no = 1
+        self.limit_yuan = 3.0
         self.results = {}
 
     def available(self):
@@ -221,6 +231,11 @@ class BlackboardAgents:
             "请在 notes.md 里留下对后续场景有用的经验。\n", encoding="utf-8")
         self.pending = n_scenes
         self.n_scenes = n_scenes
+        # platform limit: A board (3 scenes) 3 yuan, B board (21 scenes) 20 yuan
+        try:
+            self.limit_yuan = float(os.environ.get("PLATFORM_LIMIT_YUAN", "") or (3.0 if n_scenes <= 5 else 20.0))
+        except ValueError:
+            self.limit_yuan = 3.0 if n_scenes <= 5 else 20.0
 
     def _append_blackboard(self, scene, notes, answer_size):
         notes = (notes or "").strip()
@@ -234,6 +249,11 @@ class BlackboardAgents:
             text = path.read_text(encoding="utf-8")
             if "暂无记录" in text:
                 text = "# 黑板（前面场景留下的经验）\n\n"
+            head = f"## {scene}\n"
+            cut = text.find(head)
+            if cut >= 0:                      # a later pass supersedes the earlier summary
+                nxt = text.find("\n## ", cut + len(head))
+                text = text[:cut] + (text[nxt + 1:] if nxt >= 0 else "")
             text = text + "\n" + entry
             if len(text) > BLACKBOARD_CAP:
                 # keep the header and the most recent entries
@@ -243,20 +263,25 @@ class BlackboardAgents:
                 text = header + (body[cut + 1:] if cut >= 0 else body)
             path.write_text(text, encoding="utf-8")
 
-    def _scene_caps(self):
-        """Money/minutes for the next scene: no per-scene money cap (only the total
-        budget); time is shared fairly among the scenes still pending."""
-        with self._lock:
-            remaining_budget = max(0.0, self.budget - self.cost)
-            pending = max(1, self.pending)
-        money = remaining_budget if remaining_budget >= 0.01 else 0.0
-        remaining_min = max(0.0, (self.deadline - time.time()) / 60.0)
-        minutes = max(0.0, min(15.0, remaining_min * self.workers / pending, remaining_min - 0.5))
+    def _pass_caps(self, scenes):
+        """(money, minutes) for one scene inside the current pass."""
+        money = min(PASSES[self.pass_no - 1]["cap_max"],
+                    max(0.12, self.limit_yuan / max(1, self.n_scenes) * PASSES[self.pass_no - 1]["cap_frac"]))
+        rounds = max(1.0, len(scenes) / float(self.workers))
+        minutes = min(PASSES[self.pass_no - 1]["minutes"],
+                      max(0.0, (self.deadline - time.time()) / 60.0 / rounds))
         return money, minutes
 
     # ------------------------------------------------------------ one scene
-    def _workspace(self, name, index_path, data_dir):
+    def _workspace(self, name, index_path, data_dir, draft=None):
         ws = self.root / f"ws-{re.sub(r'[^A-Za-z0-9_.-]', '-', name)}"
+        prev_rules = None
+        if ws.exists():                      # second pass: fresh workspace, keep pass-1 rules
+            if (ws / "work" / "rules").is_dir():
+                prev_rules = self.root / f"prev-{ws.name}"
+                shutil.rmtree(prev_rules, ignore_errors=True)
+                shutil.copytree(ws / "work" / "rules", prev_rules)
+            shutil.rmtree(ws, ignore_errors=True)
         (ws / "scenes" / name).mkdir(parents=True)
         (ws / "scenes" / name / "Label_Index.json").symlink_to(Path(index_path).resolve())
         (ws / "scenes" / name / "data").symlink_to(Path(data_dir).resolve())
@@ -265,6 +290,13 @@ class BlackboardAgents:
             shutil.copy(WS_ASSETS / fname, ws / fname)
         (ws / "answers").mkdir()
         (ws / "work").mkdir()
+        if draft:
+            text = json.dumps(draft, ensure_ascii=False, indent=1)
+            (ws / "draft.json").write_text(text, encoding="utf-8")
+            # the reviewer edits a copy of the draft, so an interrupted pass never loses it
+            (ws / "answers" / f"{name}.json").write_text(text, encoding="utf-8")
+            if prev_rules:
+                shutil.copytree(prev_rules, ws / "work" / "prev_rules")
         agent_dir = ws / ".agent"
         agent_dir.mkdir()
         entry = {"id": self.model, "name": self.model, "reasoning": self.thinking != "off",
@@ -276,17 +308,22 @@ class BlackboardAgents:
         (agent_dir / "models.json").write_text(json.dumps(doc), encoding="utf-8")
         return ws, agent_dir
 
-    def _render_task(self, name, minutes):
+    def _render_task(self, name, minutes, money, template="TASK.md"):
         pin, pout = price_for(self.model)
+        rich = money >= 0.5
         facts = {
             "SCENE": name,
             "MINUTES": f"{minutes:.0f}",
+            "CAP": f"{money:.2f}",
             "MODEL": self.model,
             "PRICE_IN": f"{pin:g}",
             "PRICE_OUT": f"{pout:g}",
             "NSCENES": str(self.n_scenes),
+            "LIMIT": f"{self.limit_yuan:g}",
+            "EXTRA": ("预算充裕：不要急着收手，交出第一版答案后继续用规则挖漏掉的步骤和记录"
+                      if rich else "预算偏紧：锁定攻击链并写清答案后就结束，不要无意义地反复查"),
         }
-        text = (WS_ASSETS / "TASK.md").read_text(encoding="utf-8")
+        text = (WS_ASSETS / template).read_text(encoding="utf-8")
         for key, value in facts.items():
             text = text.replace("{" + key + "}", str(value))
         return text
@@ -324,17 +361,19 @@ class BlackboardAgents:
                 scene_cost[2] += tin
                 scene_cost[3] += cache
 
-    def run_scene(self, name, index_path, data_dir):
+    def run_scene(self, name, index_path, data_dir, draft=None, money=0.0, minutes=0.0):
         scene_cost = [0.0, 0, 0, 0]   # yuan, messages, input tokens, cache-hit tokens
-        money, minutes = self._scene_caps()
         if money <= 0.005 or minutes < 1.0:
             print(f"[agent] {name}: skipped (money={money:.3f} minutes={minutes:.1f})", file=sys.stderr)
             with self._lock:
                 self.pending -= 1
             self.results[name] = {"stopped": "skipped"}
             return None
-        ws, agent_dir = self._workspace(name, index_path, data_dir)
-        (ws / "TASK.md").write_text(self._render_task(name, minutes), encoding="utf-8")
+        ws, agent_dir = self._workspace(name, index_path, data_dir, draft)
+        (ws / "TASK.md").write_text(self._render_task(name, minutes, money), encoding="utf-8")
+        if draft:
+            (ws / "PASS2.md").write_text(self._render_task(name, minutes, money, "PASS2.md"),
+                                         encoding="utf-8")
         env = dict(os.environ)
         env.pop("ANSWER_PATH", None)
         env.pop("DATA_PATH", None)
@@ -342,10 +381,18 @@ class BlackboardAgents:
         env["HOME"] = str(agent_dir)
         env["PYRAPI_WS"] = str(ws)
         env["OPENAI_API_KEY"] = self.api_key
-        prompt = (f"请完成场景 {name}：先读 TASK.md 和 shared/BLACKBOARD.md。"
-                  f"本场景最多 {minutes:.0f} 分钟（超出会被强制终止）；全部场景共用 3 元，请节省。"
-                  "没有任何参考答案：先跑 hunt.py novel，按倒三角锁定攻击链后立刻写第一版答案（用 check.py 校验）"
-                  "并写 notes.md，再用剩余预算查漏改进；最后一次合法写入就是最终答案。")
+        if draft:
+            prompt = (f"请复核场景 {name} 的第一轮答案：先读 TASK.md、PASS2.md、shared/BLACKBOARD.md，再跑 "
+                      f"python3 hunt.py seed {name} draft.json --name draft 看它的摘要。"
+                      f"draft.json 是另一位分析员上一轮的答案（没有标准答案），answers/{name}.json 里已放好它的副本。"
+                      f"你的任务是找出漏掉的攻击步骤、误报和错标的战术，独立核实后在副本基础上修改"
+                      f"（每次写入都必须是完整答案，check.py 校验），最后更新 notes.md。"
+                      f"本场景最多 {minutes:.0f} 分钟；全部 {self.n_scenes} 个场景共用 {self.limit_yuan:g} 元。")
+        else:
+            prompt = (f"请完成场景 {name}：先读 TASK.md 和 shared/BLACKBOARD.md。"
+                      f"本场景最多 {minutes:.0f} 分钟（超出会被强制终止）；全部 {self.n_scenes} 个场景共用 {self.limit_yuan:g} 元。"
+                      "没有任何参考答案：先跑 hunt.py novel，按倒三角锁定攻击链后立刻写第一版答案（用 check.py 校验）"
+                      "并写 notes.md，再用剩余时间查漏改进；最后一次合法写入就是最终答案。")
         cmd = [self.pi_bin, "--print", "--mode", "json", "--no-session", "--approve",
                "--no-extensions", "--no-skills", "--no-prompt-templates",
                "--no-context-files", "--no-mcp",
@@ -391,7 +438,11 @@ class BlackboardAgents:
             pass
         size = 0
         try:
-            size = len(json.loads(answer.read_text(encoding="utf-8")).get("physical_id_set") or [])
+            doc = json.loads(answer.read_text(encoding="utf-8"))
+            if isinstance(doc.get("physical_id_set"), list) and doc["physical_id_set"]:
+                size = len(doc["physical_id_set"])
+                with self._lock:
+                    self.answers[name] = doc
         except Exception:
             pass
         self._append_blackboard(name, notes, size)
@@ -407,19 +458,31 @@ class BlackboardAgents:
         return info
 
     def run(self, scenarios):
-        def work(item):
-            name, index_path, data_dir = item
-            try:
-                return self.run_scene(name, index_path, data_dir)
-            except Exception as exc:
-                print(f"[agent] {name} crashed: {exc}", file=sys.stderr)
-                if name not in self.results:
-                    with self._lock:
-                        self.pending -= 1
-                return None
+        for p in PASSES:
+            if time.time() > self.deadline - 60:
+                print(f"[agent] pass {p['name']}: no time left, skipped", file=sys.stderr)
+                continue
+            self.pass_no = p["name"]
+            money, minutes = self._pass_caps(scenarios)
+            if money <= 0.005 or minutes < 1.0:
+                print(f"[agent] pass {p['name']}: skipped (money={money:.2f} minutes={minutes:.0f})",
+                      file=sys.stderr)
+                continue
+            self.pending = len(scenarios)
+            print(f"[agent] pass {p['name']}: {len(scenarios)} scenes, "
+                  f"{money:.2f} yuan and {minutes:.1f} min each", file=sys.stderr)
 
-        with ThreadPoolExecutor(max_workers=self.workers) as pool:
-            list(pool.map(work, scenarios))
+            def work(item, money=money, minutes=minutes, p=p):
+                name, index_path, data_dir = item
+                draft = self.answers.get(name) if p["name"] > 1 else None
+                try:
+                    return self.run_scene(name, index_path, data_dir, draft, money, minutes)
+                except Exception as exc:
+                    print(f"[agent] {name} crashed: {exc}", file=sys.stderr)
+                    return None
+
+            with ThreadPoolExecutor(max_workers=self.workers) as pool:
+                list(pool.map(work, scenarios))
 
     def cleanup(self):
         if self.root:
