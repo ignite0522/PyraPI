@@ -49,7 +49,12 @@ PRICES = (
 )
 MODEL_PREFERENCE = ("deepseek-v4.1-flash", "deepseek-v4-1-flash", "deepseek-flash",
                     "glm-5.3-flash", "hy4-flash", "deepseek-v4-pro", "hy4", "glm-5.3")
-THINKING = (("deepseek", "medium"), ("glm", "low"), ("hy4", "low"))
+# DeepSeek explorers think at "high": locally it scored better than "medium" and every run
+# still finished well inside its time cap (max 247 s of 330 s).
+THINKING = (("deepseek", "high"), ("glm", "low"), ("hy4", "low"))
+# the judge makes the hardest calls (which chain, which record, which tactic): think harder.
+# Only DeepSeek is raised; other models keep their explorer level.
+JUDGE_THINKING = (("deepseek", "high"),)
 
 SYSTEM_PROMPT = (
     "你是资深威胁狩猎分析员，在一个只读日志工作区里完成一个场景的 APT 攻击链取证。"
@@ -100,6 +105,22 @@ def thinking_for(model):
         if m.startswith(prefix):
             return level
     return "off"
+
+
+def explorer_thinking_for(model):
+    override = os.environ.get("EXPLORER_THINKING", "").strip().lower()
+    return override or thinking_for(model)
+
+
+def judge_thinking_for(model):
+    override = os.environ.get("JUDGE_THINKING", "").strip().lower()
+    if override:
+        return override
+    m = (model or "").lower()
+    for prefix, level in JUDGE_THINKING:
+        if m.startswith(prefix):
+            return level
+    return thinking_for(model)
 
 
 def find_pi():
@@ -298,6 +319,8 @@ class BlackboardAgents:
         self.api_key = (api_key or "").strip()
         self.model = pick_model(models)
         self.thinking = thinking_for(self.model)
+        self.judge_thinking = judge_thinking_for(self.model)
+        self.explorer_thinking = explorer_thinking_for(self.model)
         self.budget = budget_yuan
         self.deadline = deadline
         self.workers = max(1, workers)
@@ -557,13 +580,14 @@ class BlackboardAgents:
         env["HOME"] = str(agent_dir)
         env["PYRAPI_WS"] = str(ws)
         env["OPENAI_API_KEY"] = self.api_key
+        thinking = self.judge_thinking if has_drafts else self.explorer_thinking
         cmd = [self.pi_bin, "--print", "--mode", "json", "--no-session", "--approve",
                "--no-extensions", "--no-skills", "--no-prompt-templates",
                "--no-context-files", "--no-mcp",
                "--tools", "read,bash,write,grep,find,ls,edit",
                "--system-prompt", SYSTEM_PROMPT,
                "--provider", PROVIDER_ID, "--model", self.model,
-               "--thinking", self.thinking, "--", self._prompt(name, role, minutes, has_drafts)]
+               "--thinking", thinking, "--", self._prompt(name, role, minutes, has_drafts)]
         t0 = time.time()
         run_deadline = min(self.deadline, t0 + minutes * 60.0)
         proc = subprocess.Popen(cmd, cwd=str(ws), env=env, stdin=subprocess.DEVNULL,
@@ -618,7 +642,7 @@ class BlackboardAgents:
         info = {"seconds": round(time.time() - t0), "cost": round(run_cost[0], 4),
                 "messages": run_cost[1], "input_tokens": run_cost[2],
                 "cache_share": round(run_cost[3] / max(1, run_cost[2]), 3),
-                "cap_min": round(minutes, 1),
+                "cap_min": round(minutes, 1), "thinking": thinking,
                 "stopped": stop or "finished", "answer_ids": size, "notes_chars": len(notes)}
         print(f"[agent] {tag} {info}", file=sys.stderr)
         self.results[tag] = info

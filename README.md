@@ -15,7 +15,8 @@ DataCon2026 APT 日志分析赛道：输入是每个场景的 `Label_Index.json`
 | v15 | 每场 1 个 Pi | 62.14 |
 | v17 | 探索 + 复核 | 66.03 |
 | v18b | v17 + `hunt.py schema`、补充规范字段 | 64 |
-| **v19** | **v18b + 双路探索 + 裁决** | **69.26** |
+| v19 | v18b + 双路探索 + 裁决 | 69.26 |
+| **v19c** | **v19 + 探索员和裁决的思考强度 medium → high** | **72.21** |
 
 ## 一、为什么是倒三角
 
@@ -116,7 +117,7 @@ TASK.md 里附了用评分器实测的扣分表（追错链 0 分、两条链一
 | 答案同步 | 只同步合法答案：ID 全在索引里、非空、不超过 400 条；A ∪ B 超过 400 条时保底用 A |
 | 金额 | 自动识别 A 榜 3 元 / B 榜 20 元（`PLATFORM_LIMIT_YUAN` 可覆盖）；提示词把本轮额度告诉 Pi。记账只用于日志（缓存命中按 `CACHE_PRICE_RATIO=0.1` 计） |
 | 路径隔离 | Pi 子进程环境里删掉 `ANSWER_PATH`、`DATA_PATH` |
-| 模型 | 优先 DeepSeek V4.1-Flash（thinking=medium），其次 glm-5.3-flash 等 |
+| 模型 | 优先 DeepSeek V4.1-Flash，探索员和裁决都用 thinking=high（请求体 `reasoning_effort: "high"`）；其次 glm-5.3-flash 等（low） |
 
 ## 三、运行
 
@@ -128,6 +129,8 @@ docker build --platform linux/amd64 -t pyrapi:latest .
 
 镜像基于 `node:24-bookworm-slim`，构建期安装 Python 3 与 `@earendil-works/pi-coding-agent@1.7.0`；运行期不安装任何依赖。
 
-可调参数：`USE_PI`、`PI_WORKERS`、`PI_DEADLINE_MIN`、`PLATFORM_LIMIT_YUAN`、`CACHE_PRICE_RATIO`、`PI_BIN`。
+可调参数：`USE_PI`、`PI_WORKERS`、`PI_DEADLINE_MIN`、`PLATFORM_LIMIT_YUAN`、`CACHE_PRICE_RATIO`、`EXPLORER_THINKING`、`JUDGE_THINKING`、`PI_BIN`。
+
+本地实测（3 个训练场景、3 个并行，全部 high）：探索员单次 143～247 秒、裁决 93～129 秒，均未触及时间上限；B 榜 21 场估计约 28 分钟。
 
 本仓库不包含比赛数据、标签或主办方提供的评分脚本与文档。
