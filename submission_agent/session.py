@@ -1,21 +1,28 @@
-"""Per-scene Pi agents that share a blackboard.
+"""Per-scene Pi agents that share a blackboard: two independent explorers + one judge.
 
-Each scene gets a FRESH Pi session (small, cheap context). Knowledge flows
-between scenes through files instead of conversation history:
+Every scene is worked three times, each time by a FRESH Pi session:
 
-* shared/BLACKBOARD.md – curated notes from finished scenes (read-only for the
-  agent, maintained by this module, size-capped);
-* shared/tools/        – reusable scripts any scene may save and reuse;
-* notes.md             – what the agent of the current scene wants future
-  scenes to know; appended to the blackboard when the scene ends.
+  pass A  explorer A hunts from scratch             -> its answer is synced as it writes
+  pass B  explorer B hunts from scratch, without    -> after the pass, A ∪ B is synced as
+          seeing A's answer, notes or rules            the fallback answer
+  pass J  a judge gets both answers plus a program- -> edits a pre-seeded copy of A ∪ B;
+          made comparison and decides                  its answer is synced as it writes
 
-Outside constraints: a per-scene time cap (remaining time shared among pending
-scenes), a cost log (cache hits priced at CACHE_PRICE_RATIO), a watchdog for
-stuck tool commands, and answer validation/sync handled by the caller.
+All scenes finish a pass before the next pass starts, so whenever money or time
+runs out every scene still holds its best answer so far.
+
+Knowledge flows between scenes through files: each run gets a private snapshot of
+the blackboard and shared tools (explorer B never sees its own scene's entries),
+and what it leaves behind (notes.md, new tools) is merged back afterwards.
+
+Outside constraints: per-run time caps that keep later passes funded, a cost log
+(cache hits priced at CACHE_PRICE_RATIO), a watchdog for stuck tool commands, and
+answer validation/sync handled by the caller.
 """
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import shutil
@@ -56,12 +63,15 @@ try:
     CACHE_RATIO = min(1.0, max(0.0, float(os.environ.get("CACHE_PRICE_RATIO", "0.1"))))
 except ValueError:
     CACHE_RATIO = 0.1
-# Two passes per scene: explore fast, then let a FRESH agent review its answer
-# adversarially with the blackboard now holding every scene's lessons.
+# role, nominal minutes per run, and the money shown to the agent for this run
 PASSES = (
-    {"name": 1, "minutes": 7.0, "cap_frac": 0.55, "cap_max": 0.60},
-    {"name": 2, "minutes": 8.0, "cap_frac": 0.85, "cap_max": 0.90},
+    {"role": "A", "minutes": 5.5, "money": 0.40},
+    {"role": "B", "minutes": 5.5, "money": 0.40},
+    {"role": "J", "minutes": 7.0, "money": 0.50},
 )
+MIN_RUN_MINUTES = 1.5      # never start a run with less time than this
+MAX_IDS = 400              # same cap the answer sync applies
+TOOL_FILE_LIMIT = 200_000  # bytes; larger files written to shared/tools are not shared
 
 BLACKBOARD_CAP = 10000     # characters kept in the shared blackboard (21 scenes x ~400)
 NOTE_CAP = 400             # characters taken from one scene's notes.md
@@ -186,6 +196,98 @@ def _kill_group(proc):
             pass
 
 
+# ----------------------------------------------------------------- answer helpers
+def _ids_of(doc):
+    ids = (doc or {}).get("physical_id_set")
+    return [i for i in ids if isinstance(i, str) and i.strip()] if isinstance(ids, list) else []
+
+
+def _ta_of(doc):
+    ta = (doc or {}).get("ta_physical_ids")
+    out = {}
+    if isinstance(ta, dict):
+        for t, vals in ta.items():
+            seq = vals if isinstance(vals, list) else [vals]
+            seq = [v for v in seq if isinstance(v, str) and v.strip()]
+            if isinstance(t, str) and seq:
+                out[t] = seq
+    return out
+
+
+def union_answer(a, b):
+    """A ∪ B. Tactic candidates: ids both explorers chose first, then A and B alternately."""
+    ids = list(dict.fromkeys(_ids_of(a) + _ids_of(b)))
+    ta_a, ta_b = _ta_of(a), _ta_of(b)
+    ta = {}
+    for t in sorted(set(ta_a) | set(ta_b)):
+        la, lb = ta_a.get(t, []), ta_b.get(t, [])
+        both = [x for x in la if x in lb]
+        alt = [x for pair in zip(la, lb) for x in pair] + la[len(lb):] + lb[len(la):]
+        ta[t] = list(dict.fromkeys(both + alt))[:10]
+    return {"ta_physical_ids": ta, "physical_id_set": ids}
+
+
+def _host_of(filepath):
+    parts = filepath.split("/")
+    return parts[1].split(".")[0] if len(parts) > 1 else filepath
+
+
+def compare_report(scene, a, b, index):
+    """Program-made A/B comparison for the judge (uses only Label_Index, no log reading)."""
+    va = [i for i in _ids_of(a) if i in index]
+    vb = [i for i in _ids_of(b) if i in index]
+    sa, sb = set(va), set(vb)
+    both = sa & sb
+    lines = [f"# 场景 {scene}：两位分析员的答案对比（程序生成）", ""]
+    if not va or not vb:
+        lines.append(f"只有一份可用答案（A {len(va)} 条，B {len(vb)} 条）：按单份草稿复核。")
+        return "\n".join(lines) + "\n"
+    jac = len(both) / max(1, len(sa | sb))
+    lines += [
+        f"- A：{len(va)} 条，战术 {sorted(_ta_of(a))}",
+        f"- B：{len(vb)} 条，战术 {sorted(_ta_of(b))}",
+        f"- 共同记录 {len(both)} 条（占 A {len(both) / len(sa):.0%}，占 B {len(both) / len(sb):.0%}，"
+        f"Jaccard {jac:.2f}）",
+        "",
+        "| 主机 | 只在 A | 共同 | 只在 B |",
+        "|---|---|---|---|",
+    ]
+    rows = {}
+    for group, ids in (("a", sa - both), ("both", both), ("b", sb - both)):
+        for i in ids:
+            h = _host_of(index[i]["filepath"])
+            rows.setdefault(h, {"a": 0, "both": 0, "b": 0})[group] += 1
+    for h, c in sorted(rows.items(), key=lambda kv: -sum(kv[1].values())):
+        lines.append(f"| {h} | {c['a']} | {c['both']} | {c['b']} |")
+    lines.append("")
+    if jac >= 0.5:
+        lines.append("提示：重合度高，两人大概率追的是同一条攻击链——合并、去误报、补齐多源重复和登录记录。")
+    elif jac >= 0.15:
+        lines.append("提示：部分重合——共同部分多半是主干；只在一方的记录逐类核实（可能是另一方漏收，也可能是误报）。")
+    else:
+        lines.append("提示：几乎不重合，两人追的是**不同的攻击链**——按判别表逐项裁决，拿不准就两条一起交。")
+    return "\n".join(lines) + "\n"
+
+
+_NOTE_KEYS = ("攻击", "有效", "诱饵", "教训")
+
+
+def _compact_notes(notes, cap=NOTE_CAP):
+    """Fit notes into `cap` characters while keeping every one of the 4 summary lines.
+
+    A plain head cut would keep only the first (usually longest) line and drop the
+    decoy/lesson lines, which are the most useful ones for later scenes."""
+    notes = (notes or "").strip()
+    if len(notes) <= cap:
+        return notes
+    lines = [l.strip() for l in notes.splitlines() if l.strip()]
+    keyed = [l for l in lines if l.lstrip("-*# ").startswith(_NOTE_KEYS)]
+    lines = (keyed or lines)[:4]
+    share = max(40, cap // max(1, len(lines)) - 1)
+    out = "\n".join(l if len(l) <= share else l[:share - 1] + "…" for l in lines)
+    return out[:cap]
+
+
 # ----------------------------------------------------------------- orchestration
 class BlackboardAgents:
     def __init__(self, base_url, api_key, models, budget_yuan, deadline,
@@ -211,11 +313,13 @@ class BlackboardAgents:
         self._bb_lock = threading.Lock()
         self.root = None
         self.shared = None
-        self.pending = 0
         self.n_scenes = 0
-        self.answers = {}          # scene -> latest valid answer (input of the next pass)
-        self.pass_no = 1
         self.limit_yuan = 3.0
+        self.board = {}            # scene -> latest 4-line summary (insertion order = recency)
+        self.tool_owner = {}       # shared tool file name -> scene that wrote it
+        self.drafts = {}           # (scene, role) -> latest non-empty answer of that run
+        self.fallback = {}         # scene -> answer synced after pass B (A ∪ B, or A, or B)
+        self.reports = {}          # scene -> A/B comparison text for the judge
         self.results = {}
 
     def available(self):
@@ -226,77 +330,126 @@ class BlackboardAgents:
         self.root = Path(tempfile.mkdtemp(prefix="pyrapi-"))
         self.shared = self.root / "shared"
         (self.shared / "tools").mkdir(parents=True)
-        (self.shared / "BLACKBOARD.md").write_text(
-            "# 黑板（前面场景留下的经验）\n\n暂无记录：你是第一个场景。"
-            "请在 notes.md 里留下对后续场景有用的经验。\n", encoding="utf-8")
-        self.pending = n_scenes
         self.n_scenes = n_scenes
         # platform limit: A board (3 scenes) 3 yuan, B board (21 scenes) 20 yuan
         try:
             self.limit_yuan = float(os.environ.get("PLATFORM_LIMIT_YUAN", "") or (3.0 if n_scenes <= 5 else 20.0))
         except ValueError:
             self.limit_yuan = 3.0 if n_scenes <= 5 else 20.0
+        self._write_global_board()
 
-    def _append_blackboard(self, scene, notes, answer_size):
-        notes = (notes or "").strip()
+    def _board_text(self, exclude=None):
+        entries = [(s, n) for s, n in self.board.items() if s != exclude]
+        if not entries:
+            return ("# 黑板（前面场景留下的经验）\n\n暂无记录。"
+                    "请在 notes.md 里留下对后续场景有用的经验。\n")
+        header = "# 黑板（前面场景留下的经验）\n\n"
+        kept, size = [], len(header)
+        for s, n in reversed(entries):              # newest first, until the cap
+            block = f"## {s}\n{n}\n\n"
+            if size + len(block) > BLACKBOARD_CAP:
+                header = "# 黑板（前面场景留下的经验，较早的记录已滚动删除）\n\n"
+                break
+            kept.append(block)
+            size += len(block)
+        return header + "".join(reversed(kept))
+
+    def _write_global_board(self):
+        (self.shared / "BLACKBOARD.md").write_text(self._board_text(), encoding="utf-8")
+
+    def _append_blackboard(self, scene, notes):
+        notes = _compact_notes(notes)
         if not notes:
             return
-        if len(notes) > NOTE_CAP:
-            notes = notes[:NOTE_CAP] + "…"
-        entry = f"## {scene}\n{notes}\n"
         with self._bb_lock:
-            path = self.shared / "BLACKBOARD.md"
-            text = path.read_text(encoding="utf-8")
-            if "暂无记录" in text:
-                text = "# 黑板（前面场景留下的经验）\n\n"
-            head = f"## {scene}\n"
-            cut = text.find(head)
-            if cut >= 0:                      # a later pass supersedes the earlier summary
-                nxt = text.find("\n## ", cut + len(head))
-                text = text[:cut] + (text[nxt + 1:] if nxt >= 0 else "")
-            text = text + "\n" + entry
-            if len(text) > BLACKBOARD_CAP:
-                # keep the header and the most recent entries
-                header = "# 黑板（前面场景留下的经验，较早的记录已滚动删除）\n\n"
-                body = text[len(text) - (BLACKBOARD_CAP - len(header)):]
-                cut = body.find("\n## ")
-                text = header + (body[cut + 1:] if cut >= 0 else body)
-            path.write_text(text, encoding="utf-8")
+            self.board.pop(scene, None)              # a later run supersedes the earlier summary
+            self.board[scene] = notes
+            self._write_global_board()
 
-    def _pass_caps(self, scenes):
-        """(money, minutes) for one scene inside the current pass."""
-        money = min(PASSES[self.pass_no - 1]["cap_max"],
-                    max(0.12, self.limit_yuan / max(1, self.n_scenes) * PASSES[self.pass_no - 1]["cap_frac"]))
-        rounds = max(1.0, len(scenes) / float(self.workers))
-        minutes = min(PASSES[self.pass_no - 1]["minutes"],
-                      max(0.0, (self.deadline - time.time()) / 60.0 / rounds))
-        return money, minutes
+    def _shared_view(self, ws, scene, role):
+        """Private snapshot of blackboard + tools; explorer B never sees its own scene's."""
+        view = ws / "shared"
+        (view / "tools").mkdir(parents=True)
+        with self._bb_lock:
+            text = self._board_text(exclude=scene if role == "B" else None)
+            owners = dict(self.tool_owner)
+        (view / "BLACKBOARD.md").write_text(text, encoding="utf-8")
+        snapshot = {}
+        for fname, owner in owners.items():
+            if role == "B" and owner == scene:
+                continue
+            src = self.shared / "tools" / fname
+            if src.is_file():
+                data = src.read_bytes()
+                (view / "tools" / fname).write_bytes(data)
+                snapshot[fname] = data
+        return snapshot
 
-    # ------------------------------------------------------------ one scene
-    def _workspace(self, name, index_path, data_dir, draft=None):
-        ws = self.root / f"ws-{re.sub(r'[^A-Za-z0-9_.-]', '-', name)}"
-        prev_rules = None
-        if ws.exists():                      # second pass: fresh workspace, keep pass-1 rules
-            if (ws / "work" / "rules").is_dir():
-                prev_rules = self.root / f"prev-{ws.name}"
-                shutil.rmtree(prev_rules, ignore_errors=True)
-                shutil.copytree(ws / "work" / "rules", prev_rules)
-            shutil.rmtree(ws, ignore_errors=True)
+    def _harvest_tools(self, ws, scene, snapshot):
+        """Merge tools a run created or changed back into the global shared/tools."""
+        tools = ws / "shared" / "tools"
+        if not tools.is_dir():
+            return
+        for f in sorted(tools.iterdir()):
+            try:
+                if not f.is_file() or f.name.startswith(".") or f.stat().st_size > TOOL_FILE_LIMIT:
+                    continue
+                data = f.read_bytes()
+            except OSError:
+                continue
+            if snapshot.get(f.name) == data:
+                continue
+            with self._bb_lock:
+                name = f.name
+                dst = self.shared / "tools" / name
+                if dst.exists() and dst.read_bytes() != data:
+                    slug = re.sub(r"[^A-Za-z0-9_.-]", "-", scene)
+                    name = f"{f.stem}_{slug}{f.suffix}"
+                    dst = self.shared / "tools" / name
+                dst.write_bytes(data)
+                self.tool_owner[name] = scene
+
+    # ------------------------------------------------------------ time
+    def _pass_minutes(self, i, n_scenes):
+        """Nominal minutes for one run of pass i, scaled so the remaining passes still fit."""
+        rounds = math.ceil(n_scenes / float(self.workers))
+        need = sum(p["minutes"] for p in PASSES[i:]) * rounds
+        left = (self.deadline - time.time()) / 60.0 - 0.5
+        if need <= 0 or left <= 0:
+            return 0.0
+        minutes = PASSES[i]["minutes"] * min(1.0, left / need)
+        if i == 0 and minutes < MIN_RUN_MINUTES:
+            # pass A is the only source of answers: never give it up to fund later passes
+            minutes = min(PASSES[0]["minutes"], left / rounds)
+        return minutes
+
+    # ------------------------------------------------------------ one run
+    def _workspace(self, name, role, index_path, data_dir):
+        slug = re.sub(r"[^A-Za-z0-9_.-]", "-", name)
+        ws = self.root / f"ws-{slug}-{role}"
+        shutil.rmtree(ws, ignore_errors=True)
         (ws / "scenes" / name).mkdir(parents=True)
         (ws / "scenes" / name / "Label_Index.json").symlink_to(Path(index_path).resolve())
         (ws / "scenes" / name / "data").symlink_to(Path(data_dir).resolve())
-        (ws / "shared").symlink_to(self.shared)
         for fname in ("FIELDS.md", "logkit.py", "check.py", "hunt.py"):
             shutil.copy(WS_ASSETS / fname, ws / fname)
         (ws / "answers").mkdir()
         (ws / "work").mkdir()
-        if draft:
-            text = json.dumps(draft, ensure_ascii=False, indent=1)
-            (ws / "draft.json").write_text(text, encoding="utf-8")
-            # the reviewer edits a copy of the draft, so an interrupted pass never loses it
-            (ws / "answers" / f"{name}.json").write_text(text, encoding="utf-8")
-            if prev_rules:
-                shutil.copytree(prev_rules, ws / "work" / "prev_rules")
+        if role == "J":
+            a, b = self.drafts.get((name, "A")), self.drafts.get((name, "B"))
+            for tag, doc in (("a", a), ("b", b)):
+                if doc:
+                    (ws / f"draft_{tag}.json").write_text(json.dumps(doc, ensure_ascii=False, indent=1),
+                                                          encoding="utf-8")
+                rules = self.root / f"ws-{slug}-{tag.upper()}" / "work" / "rules"
+                if rules.is_dir():
+                    shutil.copytree(rules, ws / "work" / f"rules_{tag}")
+            (ws / "compare.md").write_text(self.reports.get(name, ""), encoding="utf-8")
+            seed = self.fallback.get(name)
+            if seed:
+                # the judge edits a copy of the fallback, so an interrupted judge never loses it
+                (ws / "answers" / f"{name}.json").write_text(json.dumps(seed, ensure_ascii=False, indent=1),
+                                                             encoding="utf-8")
         agent_dir = ws / ".agent"
         agent_dir.mkdir()
         entry = {"id": self.model, "name": self.model, "reasoning": self.thinking != "off",
@@ -308,9 +461,8 @@ class BlackboardAgents:
         (agent_dir / "models.json").write_text(json.dumps(doc), encoding="utf-8")
         return ws, agent_dir
 
-    def _render_task(self, name, minutes, money, template="TASK.md"):
+    def _render(self, name, minutes, money, template, judge=False):
         pin, pout = price_for(self.model)
-        rich = money >= 0.5
         facts = {
             "SCENE": name,
             "MINUTES": f"{minutes:.0f}",
@@ -320,15 +472,35 @@ class BlackboardAgents:
             "PRICE_OUT": f"{pout:g}",
             "NSCENES": str(self.n_scenes),
             "LIMIT": f"{self.limit_yuan:g}",
-            "EXTRA": ("预算充裕：不要急着收手，交出第一版答案后继续用规则挖漏掉的步骤和记录"
-                      if rich else "预算偏紧：锁定攻击链并写清答案后就结束，不要无意义地反复查"),
+            "EXTRA": ("你是本场景的裁决人，时间比探索轮更充裕，请把每一项都核实到位"
+                      if judge else
+                      "本轮时间较短：先锁定攻击链、写出完整的第一版答案，再用剩余时间查漏"),
         }
         text = (WS_ASSETS / template).read_text(encoding="utf-8")
         for key, value in facts.items():
             text = text.replace("{" + key + "}", str(value))
         return text
 
-    def _consume(self, stream, scene_cost):
+    def _prompt(self, name, role, minutes, has_drafts):
+        budget = (f"本次最多 {minutes:.0f} 分钟（超出会被强制终止）；"
+                  f"全部 {self.n_scenes} 个场景共用 {self.limit_yuan:g} 元。")
+        explore = ("先读 TASK.md 和 shared/BLACKBOARD.md。没有任何参考答案：先跑 hunt.py novel，按倒三角锁定攻击链后"
+                   "立刻写第一版答案（用 check.py 校验）并写 notes.md，再用剩余时间查漏改进；"
+                   "最后一次合法写入就是最终答案。")
+        if role == "A":
+            return f"请完成场景 {name}：" + budget + explore
+        if role == "B":
+            return (f"请完成场景 {name}：" + budget + explore +
+                    "跑完 novel 后，先按覆盖清单把进程树、登录与会话、外联三个维度各跑一条聚合键规则看长尾，"
+                    "列出至少 2 条候选链用判别表比较，再决定攻击链。")
+        if not has_drafts:
+            return f"请完成场景 {name}（前两轮没有产出可用答案）：" + budget + explore
+        return (f"请裁决场景 {name}：先读 TASK.md、JUDGE.md、compare.md、shared/BLACKBOARD.md。"
+                f"draft_a.json / draft_b.json 是两位分析员互不知情、各自独立给出的答案（没有标准答案）；"
+                f"answers/{name}.json 里已放好两者的并集。按 JUDGE.md 的流程核实、取舍，在并集基础上修改"
+                f"（每次写入都必须是完整答案，check.py 校验），最后把 notes.md 整体重写成 4 行。" + budget)
+
+    def _consume(self, stream, run_cost):
         pin_price, pout_price = price_for(self.model)
         for raw in iter(stream.readline, b""):
             line = raw.decode("utf-8", "replace").strip()
@@ -356,23 +528,27 @@ class BlackboardAgents:
                 self.tokens_out += tout
                 self.messages += 1
                 self.cost += c
-                scene_cost[0] += c
-                scene_cost[1] += 1
-                scene_cost[2] += tin
-                scene_cost[3] += cache
+                run_cost[0] += c
+                run_cost[1] += 1
+                run_cost[2] += tin
+                run_cost[3] += cache
 
-    def run_scene(self, name, index_path, data_dir, draft=None, money=0.0, minutes=0.0):
-        scene_cost = [0.0, 0, 0, 0]   # yuan, messages, input tokens, cache-hit tokens
-        if money <= 0.005 or minutes < 1.0:
-            print(f"[agent] {name}: skipped (money={money:.3f} minutes={minutes:.1f})", file=sys.stderr)
-            with self._lock:
-                self.pending -= 1
-            self.results[name] = {"stopped": "skipped"}
+    def run_scene(self, name, index_path, data_dir, role, money, minutes):
+        tag = f"{name}/{role}"
+        left = (self.deadline - time.time()) / 60.0
+        minutes = min(minutes, left - 0.25)
+        if minutes < MIN_RUN_MINUTES:
+            print(f"[agent] {tag}: skipped (minutes left {left:.1f})", file=sys.stderr)
+            self.results[tag] = {"stopped": "skipped"}
             return None
-        ws, agent_dir = self._workspace(name, index_path, data_dir, draft)
-        (ws / "TASK.md").write_text(self._render_task(name, minutes, money), encoding="utf-8")
-        if draft:
-            (ws / "PASS2.md").write_text(self._render_task(name, minutes, money, "PASS2.md"),
+        run_cost = [0.0, 0, 0, 0]   # yuan, messages, input tokens, cache-hit tokens
+        ws, agent_dir = self._workspace(name, role, index_path, data_dir)
+        snapshot = self._shared_view(ws, name, role)
+        has_drafts = role == "J" and ((ws / "draft_a.json").exists() or (ws / "draft_b.json").exists())
+        (ws / "TASK.md").write_text(self._render(name, minutes, money, "TASK.md", judge=has_drafts),
+                                    encoding="utf-8")
+        if has_drafts:
+            (ws / "JUDGE.md").write_text(self._render(name, minutes, money, "JUDGE.md", judge=True),
                                          encoding="utf-8")
         env = dict(os.environ)
         env.pop("ANSWER_PATH", None)
@@ -381,37 +557,28 @@ class BlackboardAgents:
         env["HOME"] = str(agent_dir)
         env["PYRAPI_WS"] = str(ws)
         env["OPENAI_API_KEY"] = self.api_key
-        if draft:
-            prompt = (f"请复核场景 {name} 的第一轮答案：先读 TASK.md、PASS2.md、shared/BLACKBOARD.md，再跑 "
-                      f"python3 hunt.py seed {name} draft.json --name draft 看它的摘要。"
-                      f"draft.json 是另一位分析员上一轮的答案（没有标准答案），answers/{name}.json 里已放好它的副本。"
-                      f"你的任务是找出漏掉的攻击步骤、误报和错标的战术，独立核实后在副本基础上修改"
-                      f"（每次写入都必须是完整答案，check.py 校验），最后更新 notes.md。"
-                      f"本场景最多 {minutes:.0f} 分钟；全部 {self.n_scenes} 个场景共用 {self.limit_yuan:g} 元。")
-        else:
-            prompt = (f"请完成场景 {name}：先读 TASK.md 和 shared/BLACKBOARD.md。"
-                      f"本场景最多 {minutes:.0f} 分钟（超出会被强制终止）；全部 {self.n_scenes} 个场景共用 {self.limit_yuan:g} 元。"
-                      "没有任何参考答案：先跑 hunt.py novel，按倒三角锁定攻击链后立刻写第一版答案（用 check.py 校验）"
-                      "并写 notes.md，再用剩余时间查漏改进；最后一次合法写入就是最终答案。")
         cmd = [self.pi_bin, "--print", "--mode", "json", "--no-session", "--approve",
                "--no-extensions", "--no-skills", "--no-prompt-templates",
                "--no-context-files", "--no-mcp",
                "--tools", "read,bash,write,grep,find,ls,edit",
                "--system-prompt", SYSTEM_PROMPT,
                "--provider", PROVIDER_ID, "--model", self.model,
-               "--thinking", self.thinking, "--", prompt]
+               "--thinking", self.thinking, "--", self._prompt(name, role, minutes, has_drafts)]
         t0 = time.time()
-        scene_deadline = min(self.deadline, t0 + minutes * 60.0)
+        run_deadline = min(self.deadline, t0 + minutes * 60.0)
         proc = subprocess.Popen(cmd, cwd=str(ws), env=env, stdin=subprocess.DEVNULL,
                                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                 start_new_session=True)
-        reader = threading.Thread(target=self._consume, args=(proc.stdout, scene_cost), daemon=True)
+        reader = threading.Thread(target=self._consume, args=(proc.stdout, run_cost), daemon=True)
         reader.start()
         stop = None
         answer = ws / "answers" / f"{name}.json"
+        # explorer A and the judge publish as they go; explorer B only feeds the fallback,
+        # so a weaker B can never overwrite A on its own
+        live = role in ("A", "J")
 
         def sync():
-            if self.on_answer:
+            if live and self.on_answer:
                 self.on_answer(name, answer)
 
         tick = 0
@@ -421,7 +588,7 @@ class BlackboardAgents:
             if tick % 5 == 0:
                 kill_stuck_tools(proc.pid, self.tool_timeout)
                 sync()
-            if time.time() > scene_deadline:
+            if time.time() > run_deadline:
                 stop = "time"
             elif self.cost >= self.budget:
                 stop = "total budget"
@@ -439,46 +606,69 @@ class BlackboardAgents:
         size = 0
         try:
             doc = json.loads(answer.read_text(encoding="utf-8"))
-            if isinstance(doc.get("physical_id_set"), list) and doc["physical_id_set"]:
-                size = len(doc["physical_id_set"])
+            if _ids_of(doc):
+                size = len(_ids_of(doc))
                 with self._lock:
-                    self.answers[name] = doc
+                    self.drafts[(name, role)] = doc
         except Exception:
             pass
-        self._append_blackboard(name, notes, size)
-        with self._lock:
-            self.pending -= 1
-        info = {"seconds": round(time.time() - t0), "cost": round(scene_cost[0], 4),
-                "messages": scene_cost[1], "input_tokens": scene_cost[2],
-                "cache_share": round(scene_cost[3] / max(1, scene_cost[2]), 3),
+        self._append_blackboard(name, notes)
+        self._harvest_tools(ws, name, snapshot)
+        shutil.rmtree(ws / "work" / "hits", ignore_errors=True)   # big; nobody needs them later
+        info = {"seconds": round(time.time() - t0), "cost": round(run_cost[0], 4),
+                "messages": run_cost[1], "input_tokens": run_cost[2],
+                "cache_share": round(run_cost[3] / max(1, run_cost[2]), 3),
                 "cap_min": round(minutes, 1),
                 "stopped": stop or "finished", "answer_ids": size, "notes_chars": len(notes)}
-        print(f"[agent] {name} {info}", file=sys.stderr)
-        self.results[name] = info
+        print(f"[agent] {tag} {info}", file=sys.stderr)
+        self.results[tag] = info
         return info
 
-    def run(self, scenarios):
-        for p in PASSES:
-            if time.time() > self.deadline - 60:
-                print(f"[agent] pass {p['name']}: no time left, skipped", file=sys.stderr)
+    # ------------------------------------------------------------ between B and J
+    def _build_fallbacks(self, scenarios):
+        """After pass B: publish A ∪ B (or whichever exists) and prepare the judge's comparison."""
+        for name, index_path, _d in scenarios:
+            a, b = self.drafts.get((name, "A")), self.drafts.get((name, "B"))
+            if a and b:
+                fb = union_answer(a, b)
+                if len(_ids_of(fb)) > MAX_IDS:
+                    fb = a
+            else:
+                fb = a or b
+            try:
+                index = json.loads(Path(index_path).read_text(encoding="utf-8"))
+                self.reports[name] = compare_report(name, a, b, index)
+                del index
+            except Exception as exc:
+                self.reports[name] = f"# 对比生成失败：{exc}\n"
+            if not fb:
                 continue
-            self.pass_no = p["name"]
-            money, minutes = self._pass_caps(scenarios)
-            if money <= 0.005 or minutes < 1.0:
-                print(f"[agent] pass {p['name']}: skipped (money={money:.2f} minutes={minutes:.0f})",
-                      file=sys.stderr)
-                continue
-            self.pending = len(scenarios)
-            print(f"[agent] pass {p['name']}: {len(scenarios)} scenes, "
-                  f"{money:.2f} yuan and {minutes:.1f} min each", file=sys.stderr)
+            self.fallback[name] = fb
+            path = self.root / "fallback" / f"{name}.json"
+            path.parent.mkdir(exist_ok=True)
+            path.write_text(json.dumps(fb, ensure_ascii=False), encoding="utf-8")
+            if self.on_answer:
+                self.on_answer(name, path)
+            print(f"[agent] {name}: fallback ids={len(_ids_of(fb))} "
+                  f"(A={len(_ids_of(a))}, B={len(_ids_of(b))})", file=sys.stderr)
 
-            def work(item, money=money, minutes=minutes, p=p):
+    def run(self, scenarios):
+        for i, p in enumerate(PASSES):
+            if p["role"] == "J":
+                self._build_fallbacks(scenarios)
+            minutes = self._pass_minutes(i, len(scenarios))
+            if minutes < MIN_RUN_MINUTES:
+                print(f"[agent] pass {p['role']}: skipped ({minutes:.1f} min per run)", file=sys.stderr)
+                continue
+            print(f"[agent] pass {p['role']}: {len(scenarios)} scenes, {minutes:.1f} min per run",
+                  file=sys.stderr)
+
+            def work(item, p=p, minutes=minutes):
                 name, index_path, data_dir = item
-                draft = self.answers.get(name) if p["name"] > 1 else None
                 try:
-                    return self.run_scene(name, index_path, data_dir, draft, money, minutes)
+                    return self.run_scene(name, index_path, data_dir, p["role"], p["money"], minutes)
                 except Exception as exc:
-                    print(f"[agent] {name} crashed: {exc}", file=sys.stderr)
+                    print(f"[agent] {name}/{p['role']} crashed: {exc}", file=sys.stderr)
                     return None
 
             with ThreadPoolExecutor(max_workers=self.workers) as pool:

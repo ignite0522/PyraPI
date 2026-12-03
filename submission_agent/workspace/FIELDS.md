@@ -3,10 +3,15 @@
 > 字段随日志类型/事件变化，不是每条都全。文本日志按原始格式解析。
 
 ## eCAR（`<host>/ecar.json`，JSONL，一行一条）
-- 字段：`timestamp_ms`（毫秒时间戳）、`hostname`、`object`（PROCESS/FILE/MODULE/FLOW/USER_SESSION…）、
-  `action`（CREATE/TERMINATE/LOAD/CONNECT/LOGIN…）、`pid`、`ppid`、`principal`（账号）、
-  `properties.command_line`、`properties.image_path`、`properties.parent_image_path`、
-  `properties.file_path`、`properties.dst_ip`、`properties.dst_port`、`properties.src_ip`。
+- 字段：`timestamp_ms`（毫秒时间戳）、`hostname`、`object`（PROCESS/FILE/MODULE/REGISTRY/FLOW/USER_SESSION/THREAD…）、
+  `action`（CREATE/TERMINATE/LOAD/CONNECT/LOGIN/OPEN/MODIFY/REMOTE_CREATE…）、`pid`、`ppid`、`principal`（账号），
+  以及 `properties.*`：`command_line`、`image_path`、`parent_image_path`、`file_path`、`module_path`、
+  `dst_ip`、`dst_port`、`src_ip`、`src_port`、`protocol`、`direction`、`logon_id`、`session_id`、`session_type`、
+  `outcome`、`registry_key`、`registry_value`、`target_pid`、`target_image_path`、`granted_access`。
+- 规范字段（`logkit.fields()`）：`user`、`image`、`cmd`、`parent`、`file`、`reg_key`、`reg_value`、
+  `logon_id`、`session_id`、`logon_type`、`outcome`、`target_pid`、`target_image`、`granted_access`、
+  `src_ip`、`src_port`、`dst_ip`、`dst_port`、`proto`。
+- 拿不准就用 `python3 hunt.py schema <场景>` 看本场景实际有哪些字段。
 - grep 例：`grep -F '"action":"CREATE"' data/<host>/ecar.json | grep -iE 'downloads|\\.cmd|appdata' | head`
 - 进程链：用 `pid`/`ppid` 串父子；用 `image_path`/`parent_image_path` 看谁启动谁。
 

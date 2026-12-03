@@ -21,6 +21,10 @@ Commands:
     python3 hunt.py novel <scene>
         -> leads: files created then executed/loaded, binaries run only 1-2 times,
            external endpoints contacted by a single host, self-signed CN=<IP> certificates
+    python3 hunt.py schema <scene> [--bare]
+        -> one line per event type: record count, normalized fields f carries, and the raw
+           fields that are NOT mapped yet (with sample values); --bare lists only event
+           types where f carries nothing beyond src/host/event/ts
     python3 hunt.py seed <scene> <answer.json> [--name mine]
         -> turn an answer file (e.g. answers/<scene>.json) into a hit set (label = tactic or "-"),
            prints the same summary as run; then peek/ids work on it
@@ -277,6 +281,48 @@ def cmd_novel(a):
     return 0
 
 
+_SCHEMA_NOISE = re.compile(
+    r"(?i)^(id|objectid|actorid|tid|uid|fuid|trans_id|.*guid|.*rtid|timestamp_ms|utctime|"
+    r"hostname|object|action|principal|pid|ppid|processid|newprocessid|parentprocessid|"
+    r"layername|layernam(e)?)$")
+
+
+def cmd_schema(a):
+    """What does f actually carry per event type, and which raw fields are NOT mapped?"""
+    stats = collections.defaultdict(lambda: {"n": 0, "norm": set(), "raw": {}})
+    total = 0
+    for fp in logkit.files(a.scene):
+        for rid, i, raw in logkit.iter_records(a.scene, fp):
+            f = logkit.fields(fp, raw)
+            key = (f.get("src", "?"), str(f.get("event", "?")))
+            st = stats[key]
+            st["n"] += 1
+            total += 1
+            for k in f:
+                if k != "_":
+                    st["norm"].add(k)
+            for k, v in (f.get("_") or {}).items():
+                if k not in st["raw"] and v not in (None, "", "-", [], {}) \
+                        and k not in logkit.CONSUMED and not _SCHEMA_NOISE.match(k):
+                    st["raw"][k] = str(v)[:40]
+    out = Out()
+    bare = [(k, st) for k, st in stats.items()
+            if not (st["norm"] - {"src", "host", "event", "ts"})]
+    out(f"schema {a.scene}: {total} 条记录，{len(stats)} 类事件；"
+        f"其中 {len(bare)} 类没有任何规范字段（Pi 只能读原文或 f['_']）")
+    out("（每行：条数 | 事件 | f 里可用的规范字段 | 未映射的原始字段(样例值)）")
+    for (src, ev), st in sorted(stats.items(), key=lambda x: -x[1]["n"]):
+        if a.bare and (src, ev) not in dict(bare):
+            continue
+        norm = sorted(st["norm"] - {"src", "host", "event", "ts"})
+        miss = dict(st["raw"])
+        line = f"{st['n']:>7} | {src}|{ev} | f: {','.join(norm) or '-'}"
+        if miss:
+            line += " | 未映射: " + ", ".join(f"{k}={v!r}" for k, v in list(miss.items())[:a.width])
+        out(line)
+    return 0
+
+
 def cmd_seed(a):
     doc = json.loads(Path(a.answer).read_text(encoding="utf-8"))
     label = {}
@@ -363,6 +409,10 @@ def main(argv):
     r.add_argument("--rare", type=int, default=8, help="长尾 label 先展示多少个")
     nv = sub.add_parser("novel")
     nv.add_argument("scene")
+    sc = sub.add_parser("schema")
+    sc.add_argument("scene")
+    sc.add_argument("--bare", action="store_true", help="只看完全没有规范字段的事件类")
+    sc.add_argument("--width", type=int, default=6, help="每个事件类展示几个未映射字段")
     sd = sub.add_parser("seed")
     sd.add_argument("scene"); sd.add_argument("answer"); sd.add_argument("--name", default="mine")
     sd.add_argument("--show", type=int, default=6); sd.add_argument("--width", type=int, default=220)
@@ -373,7 +423,7 @@ def main(argv):
         q.add_argument("--n", type=int, default=10); q.add_argument("--width", type=int, default=400)
         q.add_argument("--out")
     a = p.parse_args(argv)
-    return {"run": cmd_run, "novel": cmd_novel, "seed": cmd_seed, "peek": cmd_peek, "ids": cmd_ids}[a.cmd](a)
+    return {"run": cmd_run, "novel": cmd_novel, "schema": cmd_schema, "seed": cmd_seed, "peek": cmd_peek, "ids": cmd_ids}[a.cmd](a)
 
 
 if __name__ == "__main__":

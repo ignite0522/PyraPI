@@ -150,6 +150,118 @@ _SYSLOG_RE = re.compile(r"^<\d+>\d?\s*(\S+)\s+(\S+)\s+(\S+)\s+(\S+)\s+\S+\s+\S+\
 _WEB_RE = re.compile(r'^(\S+) \S+ (\S+) \[([^\]]+)\] "([^"]*)" (\d{3}) (\S+)(?: "([^"]*)" "([^"]*)")?')
 _TIME_RE = re.compile(r'SystemTime="([^"]+)"')
 
+# raw field name -> normalized name. fields() only reads names listed here (and CONSUMED),
+# so `hunt.py schema` can compute exactly which raw fields of a scene are still unmapped.
+XML_MAP = {
+    "user": ("User", "TargetUserName", "SubjectUserName", "SourceUser"),
+    "image": ("Image", "NewProcessName", "ProcessName", "SourceImage", "Application"),
+    "cmd": ("CommandLine",),
+    "parent": ("ParentImage", "ParentProcessName"),
+    "file": ("TargetFilename", "ImageLoaded", "TargetObject"),
+    "target_image": ("TargetImage",),
+    "target_user": ("TargetOutboundUserName",),
+    "src_ip": ("SourceIp", "IpAddress", "SourceAddress", "NetworkAddress"),
+    "src_port": ("SourcePort", "IpPort", "NetworkPort"),
+    "dst_ip": ("DestinationIp", "DestAddress"),
+    "dst_port": ("DestinationPort", "DestPort"),
+    "query": ("QueryName",),
+    "service": ("ServiceName",),
+    "status": ("Status",),
+    "proto": ("Protocol",),
+    "logon_id": ("TargetLogonId", "SubjectLogonId"),
+    "logon_type": ("LogonType",),
+    "host_name": ("WorkstationName", "Workstation"),
+    "target_host": ("TargetServerName",),
+    "granted_access": ("GrantedAccess",),
+    "reg_value": ("Details",),
+}
+ECAR_MAP = {
+    "user": ("principal",),
+    "src_ip": ("src_ip",),
+    "src_port": ("src_port",),
+    "dst_ip": ("dst_ip",),
+    "dst_port": ("dst_port",),
+    "proto": ("protocol",),
+    "direction": ("direction",),
+    "logon_id": ("logon_id",),
+    "session_id": ("session_id",),
+    "logon_type": ("session_type",),
+    "outcome": ("outcome",),
+    "target_pid": ("target_pid",),
+    "target_image": ("target_image_path",),
+    "granted_access": ("granted_access",),
+    "reg_key": ("registry_key",),
+    "reg_value": ("registry_value",),
+}
+ZEEK_MAP = {
+    "src_ip": ("id.orig_h",),
+    "src_port": ("id.orig_p",),
+    "dst_ip": ("id.resp_h", "tx_hosts"),
+    "dst_port": ("id.resp_p",),
+    "proto": ("proto",),
+    "service": ("service",),
+    "query": ("query",),
+    "uri": ("uri",),
+    "method": ("method",),
+    "sni": ("server_name", "certificate.subject"),
+    "cert_issuer": ("certificate.issuer",),
+    "cert_serial": ("certificate.serial",),
+    "fingerprint": ("fingerprint",),
+    "ua": ("user_agent",),
+    "status": ("status_code",),
+    "file": ("filename",),
+    "mime": ("mime_type",),
+    "bytes_out": ("orig_bytes", "request_body_len", "seen_bytes"),
+    "bytes_in": ("resp_bytes", "response_body_len"),
+    "duration": ("duration",),
+    "conn_state": ("conn_state",),
+    "qtype": ("qtype_name",),
+    "answers": ("answers",),
+    "rcode": ("rcode_name",),
+    "assigned_addr": ("assigned_addr",),
+    "mac": ("mac",),
+    "host_name": ("host_name",),
+    "machine": ("machine",),
+    "compile_ts": ("compile_ts",),
+}
+CONSUMED = set()
+for _t in (XML_MAP, ECAR_MAP, ZEEK_MAP):
+    for _names in _t.values():
+        CONSUMED.update(_names)
+CONSUMED.update({
+    # ecar envelope / process fields read explicitly below
+    "timestamp_ms", "hostname", "object", "action", "pid", "ppid", "image_path", "parent_image_path",
+    "command_line", "file_path", "module_path",
+    # XML process ids and time
+    "ProcessId", "NewProcessId", "ParentProcessId", "SystemTime",
+    # zeek time
+    "ts", "host",
+})
+NORM_KEYS = {"src", "host", "event", "ts", "user", "pid", "ppid", "image", "cmd", "parent", "file",
+             "src_ip", "src_port", "dst_ip", "dst_port", "query", "uri", "sni", "status", "ua", "msg",
+             "target_pid", "target_image", "target_user", "target_host", "granted_access",
+             "logon_id", "session_id", "logon_type", "outcome", "proto", "direction", "service",
+             "reg_key", "reg_value", "host_name", "cert_issuer", "cert_serial", "fingerprint",
+             "mime", "bytes_out", "bytes_in", "duration", "conn_state", "qtype", "answers", "rcode",
+             "assigned_addr", "mac", "machine", "compile_ts", "method"}
+
+
+def _int(v):
+    try:
+        return int(v, 16) if isinstance(v, str) and v.lower().startswith("0x") else int(v)
+    except (TypeError, ValueError):
+        return None
+
+
+def _apply(out, d, table, ints=()):
+    for norm, names in table.items():
+        for n in names:
+            v = d.get(n)
+            if v in (None, "", "-"):
+                continue
+            out[norm] = _int(v) if norm in ints else v
+            break
+
 
 def _iso(ts):
     try:
@@ -160,14 +272,18 @@ def _iso(ts):
 
 
 def fields(fp, raw):
-    """Parse one record into a flat dict with normalized keys (missing keys are simply absent):
+    """Parse one record into a flat dict with normalized keys (missing keys are simply absent).
 
     src    ecar | security | sysmon | zeek:<log> | syslog | web | bash | other
     host   short host name (from the path)          event  ecar OBJECT/ACTION, XML EventID, zeek log name
     ts     epoch seconds (float)                    user, pid, ppid (int), image, cmd, parent, file
-    src_ip, dst_ip, dst_port (int)                  query, uri, sni, status, ua, msg (syslog program: message)
+    src_ip/src_port, dst_ip/dst_port (int)          query, uri, method, sni, status, ua, msg
+    logon_id, session_id, logon_type, outcome      target_pid, target_image, target_user, target_host
+    reg_key, reg_value, service, proto             bytes_out/bytes_in, duration, conn_state, mime
     _      every original field, flattened (XML Data Name=value, JSON leaves)
     Never raises; unparseable records give {"src": ..., "host": ..., "msg": raw[:500]}.
+    All raw names read here are listed in logkit.CONSUMED; `hunt.py schema <scene>` uses that
+    to show which raw fields of a scene are still unmapped.
     """
     parts = fp.split("/")
     name = parts[-1]
@@ -179,69 +295,54 @@ def fields(fp, raw):
         if name.endswith(".xml"):
             d = {k: v.strip() for k, v in _DATA_RE.findall(raw)}
             tags = dict(_TAG_RE.findall(raw))
-            eid = tags.get("EventID", "")
-            out.update(src="sysmon" if "sysmon" in name else "security", event=eid, _=d)
+            out.update(src="sysmon" if "sysmon" in name else "security", event=tags.get("EventID", ""), _=d)
             m = _TIME_RE.search(raw)
             if m:
                 out["ts"] = _iso(m.group(1))
-            out["user"] = d.get("User") or d.get("TargetUserName") or d.get("SubjectUserName")
-            out["image"] = (d.get("Image") or d.get("NewProcessName") or d.get("ProcessName")
-                            or d.get("SourceImage"))
-            out["cmd"] = d.get("CommandLine")
-            out["parent"] = d.get("ParentImage") or d.get("ParentProcessName")
-            out["file"] = (d.get("TargetFilename") or d.get("ImageLoaded") or d.get("TargetObject")
-                           or d.get("TargetImage"))
-            out["src_ip"] = d.get("SourceIp") or d.get("IpAddress")
-            out["dst_ip"] = d.get("DestinationIp")
-            out["dst_port"] = d.get("DestinationPort")
-            out["query"] = d.get("QueryName")
-            for key, src in (("pid", ("NewProcessId", "ProcessId")), ("ppid", ("ParentProcessId", "ProcessId"))):
+            _apply(out, d, XML_MAP, ints=("src_port", "dst_port", "pid", "ppid", "target_pid"))
+            # backward compatible: Sysmon 8/10 target process also stays in `file`
+            if "file" not in out and out.get("target_image"):
+                out["file"] = out["target_image"]
+            # 4688: ProcessId is the CREATOR (= parent) of NewProcessId
+            ppid_src = ("ParentProcessId", "ProcessId") if out["event"] == "4688" else ("ParentProcessId",)
+            for key, src in (("pid", ("NewProcessId", "ProcessId", "ProcessID")),
+                             ("ppid", ppid_src), ("target_pid", ("TargetProcessId",))):
                 for k in src:
-                    v = d.get(k)
-                    if v:
-                        try:
-                            out[key] = int(v, 16) if v.lower().startswith("0x") else int(v)
-                        except ValueError:
-                            pass
+                    v = _int(d.get(k))
+                    if v is not None:
+                        out[key] = v
                         break
-            if eid != "4688":
-                out.pop("ppid", None) if "ParentProcessId" not in d else None
         elif name.endswith(".json"):
             d = dict(_flat(json.loads(raw)))
             out["_"] = d
-            if "object" in d and "action" in d:
-                out.update(src="ecar", event=f"{d.get('object')}/{d.get('action')}")
-                if d.get("timestamp_ms"):
-                    out["ts"] = float(d["timestamp_ms"]) / 1000.0
-                out["user"] = d.get("principal") or d.get("user")
-                for k in ("pid", "ppid", "dst_port"):
-                    if d.get(k) not in (None, ""):
-                        try:
-                            out[k] = int(d[k])
-                        except (TypeError, ValueError):
-                            pass
+            if "object" in d and "action" in d:          # eCAR
+                obj, act = d.get("object"), d.get("action")
+                out.update(src="ecar", event=f"{obj}/{act}")
+                if d.get("timestamp_ms") not in (None, ""):
+                    out["ts"] = _int(d["timestamp_ms"]) / 1000.0 if _int(d["timestamp_ms"]) else None
+                _apply(out, d, ECAR_MAP, ints=("pid", "ppid", "dst_port", "src_port",
+                                               "target_pid", "bytes_out", "bytes_in"))
+                for key, src in (("pid", ("pid",)), ("ppid", ("ppid",))):
+                    v = _int(d.get(src[0]))
+                    if v is not None:
+                        out[key] = v
                 out["image"] = d.get("image_path")
                 out["cmd"] = d.get("command_line")
                 out["parent"] = d.get("parent_image_path")
-                out["file"] = d.get("file_path") or d.get("module_path") or d.get("key")
-                out["src_ip"] = d.get("src_ip")
-                out["dst_ip"] = d.get("dst_ip")
-            else:
-                out.update(src="zeek:" + name[:-5], event=name[:-5])
-                if d.get("ts") is not None:
+                out["file"] = d.get("file_path") or d.get("module_path")
+                if obj == "REGISTRY":
+                    out["reg_key"] = d.get("registry_key")
+                    out["reg_value"] = d.get("registry_value") or d.get("registry_data")
+            else:                                        # Zeek
+                log = name[:-5]
+                out.update(src="zeek:" + log, event=log)
+                if d.get("ts") not in (None, ""):
                     try:
                         out["ts"] = float(d["ts"])
                     except (TypeError, ValueError):
                         pass
-                out["src_ip"] = d.get("id.orig_h")
-                out["dst_ip"] = d.get("id.resp_h")
-                if d.get("id.resp_p") is not None:
-                    out["dst_port"] = d.get("id.resp_p")
-                out["query"] = d.get("query") or d.get("host")
-                out["uri"] = d.get("uri")
-                out["sni"] = d.get("server_name") or d.get("certificate.subject")
-                out["ua"] = d.get("user_agent")
-                out["status"] = d.get("status_code")
+                _apply(out, d, ZEEK_MAP, ints=("bytes_out", "bytes_in"))
+                out["query"] = out.get("query") or d.get("host")
         elif name.endswith(".bash_history"):
             lines = raw.split("\n")
             out.update(src="bash", event="cmd", user=name[: -len(".bash_history")],
@@ -267,8 +368,7 @@ def fields(fp, raw):
                     out["ts"] = datetime.strptime(m.group(3), "%d/%b/%Y:%H:%M:%S %z").timestamp()
                 except ValueError:
                     pass
-                out.update(src_ip=m.group(1), user=None if m.group(2) == "-" else m.group(2),
-                           uri=m.group(4), status=m.group(5), ua=m.group(8))
+                out.update(src_ip=m.group(1), uri=m.group(4), status=m.group(5), ua=m.group(8))
             else:
                 out["msg"] = raw[:500]
         else:
@@ -276,12 +376,7 @@ def fields(fp, raw):
     except Exception:
         out.setdefault("src", "other")
         out["msg"] = raw[:500]
-    if isinstance(out.get("dst_port"), str):
-        try:
-            out["dst_port"] = int(out["dst_port"])
-        except ValueError:
-            pass
-    return {k: v for k, v in out.items() if v not in (None, "", "-")}
+    return {k: v for k, v in out.items() if v not in (None, "", "-", [], {})}
 
 
 def record(scene, rid):

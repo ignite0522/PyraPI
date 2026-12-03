@@ -73,9 +73,10 @@ class AnswerSync:
             mtime = path.stat().st_mtime
         except OSError:
             return
-        if self.seen.get(scene) == mtime:
+        key = str(path)                 # several runs per scene write different files
+        if self.seen.get(key) == mtime:
             return
-        self.seen[scene] = mtime
+        self.seen[key] = mtime
         try:
             self._sync_one(scene, path)
         except Exception:

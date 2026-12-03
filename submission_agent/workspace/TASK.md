@@ -37,9 +37,17 @@ def match(fp, raw, f):            # f = logkit.fields(fp, raw)，已解析好的
   把"只出现一两次的东西"放进**长尾**——攻击通常就在长尾里。
 - 不要写"关键词 OR 一大串"的规则：一个 label 下上万条，摘要没有任何区分度。hunt 会对太粗的 label、
   解析失败、规则异常给出 ⚠ 警告，看到就改规则。
-- `f` 的字段：`src`(ecar/security/sysmon/zeek:conn…/syslog/web/bash)、`host`、`event`、`ts`、`user`、
-  `pid`、`ppid`（都是 int）、`image`、`cmd`、`parent`、`file`、`src_ip`、`dst_ip`、`dst_port`、
-  `query`、`uri`、`sni`、`status`、`ua`、`msg`，原始字段全在 `f["_"]`。详见 `FIELDS.md`。
+- `f` 的常用字段（缺的字段就是不适用，`f.get(k)` 返回 None）：
+  - 通用：`src`(ecar/security/sysmon/zeek:xx/syslog/web/bash)、`host`、`event`、`ts`、`user`
+  - 进程：`pid`、`ppid`、`image`、`cmd`、`parent`；`target_pid`、`target_image`、`granted_access`（打开/注入别的进程）
+  - 文件：`file`；注册表：`reg_key`、`reg_value`
+  - 网络：`src_ip`、`src_port`、`dst_ip`、`dst_port`、`proto`、`service`、`query`、`uri`、`method`、
+    `sni`、`cert_issuer`、`cert_serial`、`fingerprint`、`status`、`ua`、`bytes_out`、`bytes_in`、`duration`
+  - 身份：`logon_id`、`session_id`、`logon_type`、`outcome`、`target_user`、`target_host`、`host_name`
+  - 文本：`msg`、`mime`、`conn_state`、`qtype`、`answers`、`rcode`、`machine`、`compile_ts`
+  - 所有原始字段仍在 `f["_"]` 里。详见 `FIELDS.md`。
+- **如果不确定某类日志有哪些字段**，跑 `python3 hunt.py schema {SCENE}`：它列出每类事件的条数、`f` 里可用的规范字段、
+  以及**还没映射的原始字段（带样例值）**。发现关键字段没映射时，用 `f["_"].get("原始字段名")` 或直接搜原文。
 - `hunt.py run` 输出强制截断到约 4000 字符，规则太宽不会多花钱。同一模式的重复记录已折叠（x37），不要逐条读。
 - 前面场景存进 `shared/tools/` 的规则可以直接 `hunt.py run {SCENE} shared/tools/xxx.py` 复用。
 
@@ -80,7 +88,8 @@ def match(fp, raw, f):            # f = logkit.fields(fp, raw)，已解析好的
 - **多源重复**：每个攻击动作在 eCAR、Sysmon、Security、Zeek 里的全部对应记录，包括进程的 TERMINATE/4689/Sysmon 5。
 
 **至少列出 2 条候选链再比较**，不要锁定第一条看起来可疑的；只有"新东西"和"短时突发"两项都占的才进答案。
-宁可漏一条弱候选，也不要整链交错（整链交错 = 精确率归零）。
+宁可漏一条弱候选，也不要整链交错（整链交错 = 0 分）。如果两条候选链都满足判据、核实后仍分不出真假，
+**两条一起交**（约 77 分），不要赌其中一条（猜对 100、猜错 0）。
 
 然后写出**你自己的第一版答案** `answers/{SCENE}.json`，并写 `notes.md`。
 
@@ -105,8 +114,8 @@ scenes/{SCENE}/data/              # 原始日志（只读）
 
 所有 ID 必须来自本场景 `Label_Index.json`，原样拷贝（用 `hunt.py ids` 导出，不要手抄）。可以反复覆盖。
 
-**notes.md = 写上黑板的总结摘要**（给后续场景看，**只写 4 行、每行不超过 70 字、总共不超过 300 字**，第 400 字之后会被直接截掉；
-不要写记录 ID，不要写过程）。交出第一版答案后立即写，结束前**整体重写**为最终版：
+**notes.md = 写上黑板的总结摘要**（给后续场景看，4 行、大约 300 字；程序只取前 400 字，超出部分自动截掉，
+**不用自己数字数、不要为了压字数反复重写**；不要写记录 ID，不要写过程）。交出第一版答案后写一次，结束前再整体重写一次：
 
 ```
 攻击：<一句话：哪台主机、入口、关键手法/IOC 类型、涉及哪些日志源>
@@ -125,15 +134,30 @@ scenes/{SCENE}/data/              # 原始日志（只读）
   StepScore = 步骤覆盖率与**记录精确率**的调和平均。
 - **F1_TA（30 分）**：每个战术只看前 3 个候选，任一命中即算命中；提交了标准答案里没有的战术算误报。
 
+各类错误的实际代价（用评分器在训练场景上实测的场景得分，满分 100）：
+
+| 情况 | 得分 |
+|---|---|
+| 完全正确 | 100 |
+| 每个步骤只交 1 条（漏掉全部多源重复记录） | 约 90 |
+| 漏掉 1 个步骤 | 约 94～97 |
+| 多交 10 条 / 30 条误报 | 约 87 / 约 72 |
+| 多报 1 个错误战术 | 约 94（标准答案只有 2 个战术时），和漏掉一整个步骤差不多 |
+| 漏报 1 个正确战术 | 约 90～97 |
+| **追错整条链（交的全是诱饵）** | **0** |
+| 真链和诱饵链一起交 | 约 77 |
+
 推论：
-1. **精确率极其重要**：每多交一条正常记录，同时拉低 20 分和 50 分两项。
-2. **同一攻击动作常被多个日志源重复记录**（eCAR PROCESS/CREATE、Sysmon 1、Security 4688；
+1. **链选错是唯一的灾难**，其余错误每处只扣几分。所以先把攻击链选对，再追求完整。
+2. **精确率很重要**：每多交一条正常记录，同时拉低 20 分和 50 分两项（约 1 分/条）。
+3. **同一攻击动作常被多个日志源重复记录**（eCAR PROCESS/CREATE、Sysmon 1、Security 4688；
    eCAR TERMINATE、Sysmon 5、Security 4689；eCAR FILE/CREATE 与 Sysmon 11；eCAR FLOW、Sysmon 3、Zeek conn/ssl/x509；
    登录：eCAR USER_SESSION、4624、syslog session opened），标准答案通常把这些重复记录都算作攻击记录——
-   找到一个动作后，把它在各个源里的对应记录一起交上。**漏掉这些重复记录是最常见的失分原因。**
-3. **战术按单条记录本身的行为来标，不按攻击链推断**：进程执行→TA0002，伪装/侧加载/删痕→TA0005，
+   找到一个动作后，把它在各个源里的对应记录一起交上。
+4. **战术按单条记录本身的行为来标，不按攻击链推断**：进程执行→TA0002，伪装/侧加载/删痕→TA0005，
    外联 C2→TA0011……只有记录本身直接体现（如创建计划任务/服务/Run 键→TA0003，读 lsass→TA0006）才报，宁缺毋滥。
-   每个战术把最有代表性的证据排前 3 位，并放进 `physical_id_set`。
+   落地脚本、侧加载 DLL、把文件复制进系统目录，这些记录本身是执行/防御规避，不要据此报 TA0003。
+   每个战术把最有代表性的 **3 条不同的**证据排前 3 位（重复 ID 占名额），并放进 `physical_id_set`。
 
 ## 五、红线
 
@@ -146,6 +170,7 @@ scenes/{SCENE}/data/              # 原始日志（只读）
 ## 六、工具
 
 - `python3 hunt.py novel {SCENE}`：攻击线索（新落地被执行/加载的文件、罕见程序、直连外部 IP、自签名证书）
+- `python3 hunt.py schema {SCENE} [--bare]`：每类事件的条数、`f` 可用的规范字段、未映射的原始字段及样例值
 - `python3 hunt.py run {SCENE} work/rules/r1.py [--files 子串] [--show 3] [--rare 8]`：跑规则，命中存 `work/hits/r1.jsonl`
 - `python3 hunt.py peek {SCENE} r1 [--label L] [--grep 正则] [--n 10]`：只读命中集的一部分
 - `python3 hunt.py ids {SCENE} r1 [--label L] [--grep 正则] [--out work/x.ids]`：导出 ID（只打印数量）
