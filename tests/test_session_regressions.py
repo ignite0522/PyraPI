@@ -98,7 +98,6 @@ class SessionRegressionTests(unittest.TestCase):
         self.run_scripted_agent("A", invalid_tail=True)
         self.assertEqual(self.read_published(), prediction("pr-a"))
 
-    @unittest.expectedFailure
     def test_shared_tail_candidate_does_not_displace_both_valid_top_threes(self):
         a = prediction("pr-a1", "pr-a2", "pr-a3", "pr-shared-tail")
         b = prediction("pr-b1", "pr-b2", "pr-b3", "pr-shared-tail")
@@ -108,7 +107,6 @@ class SessionRegressionTests(unittest.TestCase):
         merged = session.union_answer(a, b)
         self.assertTrue(correct.intersection(merged["ta_physical_ids"]["TA0002"][:3]))
 
-    @unittest.expectedFailure
     def test_disjoint_multisource_ids_do_not_prove_different_chains(self):
         # These are two physical records of the same synthetic process action.
         index = json.loads(self.index.read_text())

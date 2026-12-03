@@ -25,6 +25,7 @@ TEXT_FILES = (
     "draft_a.json", "draft_b.json", "shared/BLACKBOARD.md",
     "work/coverage.md", "work/candidates.md", "work/verdict.md",
     "work/completion.report.json",
+    "work/answer.manifest.json", "work/answer.report.json",
 )
 RULE_DIRS = ("work/rules", "work/rules_a", "work/rules_b", "shared/tools")
 INFO_FIELDS = (

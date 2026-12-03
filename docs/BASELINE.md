@@ -20,8 +20,9 @@ python3 scripts/run_baseline.py
 
 The original v19c regression suite marked 17 known defects as expected failures.
 As each defect is repaired, its test becomes an ordinary passing test. Six
-session/arbitration regressions remain deferred in the evidence-completion
-patch. The tests do not call a model or require Docker.
+session/arbitration regressions were deferred in the evidence-completion
+patch. The second engineering round fixes two of those; four session lifecycle
+regressions remain. The tests do not call a model or require Docker.
 
 Default run settings:
 
@@ -74,9 +75,18 @@ The external trace bootstrap wraps publication and lifecycle boundaries. It
 does not replace model responses, rewrite prompts, intercept the model stream,
 or select answers using labels. It snapshots notes, rules, predictions, and
 controller counters before the original cleanup runs. It also retains shallow
-`work/*.py` answer-building helpers and `work/completion.report.json`,
+`work/*.py` answer-building helpers, `work/completion.report.json`,
+`work/answer.manifest.json`, and `work/answer.report.json`,
 with file-size, symlink, and known-credential redaction safeguards. It excludes `.agent`, environment
 variables, raw hit JSONL files, and model transcripts.
+
+The answer report is written before publication. Its `output_sha256` must
+match the workspace file named by `output` to confirm that candidate was
+published there. The controller reserializes final `predict.json`, so compare
+parsed JSON content, not byte hashes, across that boundary.
+Failed attempts leave the previous answer and report intact; also check the
+latest command's exit status rather than treating an old matching report as
+proof that the latest attempt succeeded.
 
 After a run, compare the stage outputs:
 
@@ -112,3 +122,19 @@ temporary workspace contains only log data and the physical-ID index; labels
 are used by the host scorer after the tool exits. The report distinguishes
 candidate precision from the hypothetical score if all candidates were
 accepted. Neither metric is a measured score for the changed agent.
+
+## Offline Tactic Replay
+
+```sh
+python3 scripts/replay_arbitration.py \
+  --run-root .local-output/baseline-YYYYMMDD-HHMMSS \
+  --data-root ../train \
+  --scorer ../参赛者初始Docker/scoring/score_predictions_v2.py
+```
+
+This prints a JSON comparison of seven fixed, label-free tactic ordering
+policies on saved A/B drafts. It does not run J, change saved answers, or
+select a runtime winner using labels. Every policy keeps the same physical
+union, including the existing fallback to A when the union exceeds 400 IDs.
+The production A-window policy protects A's originally scored candidates
+within each tactic; it does not guarantee better overall tactic F1.

@@ -236,16 +236,37 @@ def _ta_of(doc):
 
 
 def union_answer(a, b):
-    """A ∪ B. Tactic candidates: ids both explorers chose first, then A and B alternately."""
+    """Union physical evidence without displacing A's scored tactic window."""
     ids = list(dict.fromkeys(_ids_of(a) + _ids_of(b)))
     ta_a, ta_b = _ta_of(a), _ta_of(b)
     ta = {}
     for t in sorted(set(ta_a) | set(ta_b)):
         la, lb = ta_a.get(t, []), ta_b.get(t, [])
-        both = [x for x in la if x in lb]
-        alt = [x for pair in zip(la, lb) for x in pair] + la[len(lb):] + lb[len(la):]
-        ta[t] = list(dict.fromkeys(both + alt))[:10]
+        # Rank is meaningful: tail agreement cannot promote unscored candidates.
+        # The judge still receives both complete drafts to resolve disagreements.
+        ta[t] = list(dict.fromkeys(la[:3] + lb[:3]))[:3]
     return {"ta_physical_ids": ta, "physical_id_set": ids}
+
+
+def _tactic_comparison(a, b, fallback):
+    ta_a, ta_b, ta_f = _ta_of(a), _ta_of(b), _ta_of(fallback)
+    lines = [
+        "## 战术候选交接",
+        "",
+        "物理记录取并集，战术不做交替排序：保留 A 原前三窗口，B 原前三仅补空位。",
+        "这只保护已提交候选，不代表 A 的判断更准确。下表按实际保底答案展示；"
+        "未进入前三的分歧要读记录核实，完整候选仍在两份 draft 中。",
+        "",
+        "| 战术 | A 原前三 | B 原前三 | 当前保底前三 | 未入保底的原前三 |",
+        "|---|---|---|---|---|",
+    ]
+    for tactic in sorted(set(ta_a) | set(ta_b) | set(ta_f)):
+        la, lb, lf = (ta.get(tactic, [])[:3] for ta in (ta_a, ta_b, ta_f))
+        omitted = list(dict.fromkeys(x for x in la + lb if x not in lf))
+        columns = [", ".join(values) or "-" for values in (la, lb, lf, omitted)]
+        lines.append(f"| {tactic} | " + " | ".join(columns) + " |")
+    lines.append("")
+    return lines
 
 
 def _host_of(filepath):
@@ -253,8 +274,9 @@ def _host_of(filepath):
     return parts[1].split(".")[0] if len(parts) > 1 else filepath
 
 
-def compare_report(scene, a, b, index):
+def compare_report(scene, a, b, index, fallback=None):
     """Program-made A/B comparison for the judge (uses only Label_Index, no log reading)."""
+    fallback = union_answer(a, b) if fallback is None else fallback
     va = [i for i in _ids_of(a) if i in index]
     vb = [i for i in _ids_of(b) if i in index]
     sa, sb = set(va), set(vb)
@@ -262,6 +284,7 @@ def compare_report(scene, a, b, index):
     lines = [f"# 场景 {scene}：两位分析员的答案对比（程序生成）", ""]
     if not va or not vb:
         lines.append(f"只有一份可用答案（A {len(va)} 条，B {len(vb)} 条）：按单份草稿复核。")
+        lines.extend(["", *_tactic_comparison(a, b, fallback)])
         return "\n".join(lines) + "\n"
     jac = len(both) / max(1, len(sa | sb))
     lines += [
@@ -286,7 +309,10 @@ def compare_report(scene, a, b, index):
     elif jac >= 0.15:
         lines.append("提示：部分重合——共同部分多半是主干；只在一方的记录逐类核实（可能是另一方漏收，也可能是误报）。")
     else:
-        lines.append("提示：几乎不重合，两人追的是**不同的攻击链**——按判别表逐项裁决，拿不准就两条一起交。")
+        lines.append("提示：物理 ID 几乎不重合，但不能据此判定是不同攻击链；"
+                     "同一动作的不同日志源也有不同 ID。先核对主机、时间、进程实例和行为，"
+                     "确认不同链后再按判别表裁决。")
+    lines.extend(["", *_tactic_comparison(a, b, fallback)])
     return "\n".join(lines) + "\n"
 
 
@@ -454,7 +480,7 @@ class BlackboardAgents:
         (ws / "scenes" / name).mkdir(parents=True)
         (ws / "scenes" / name / "Label_Index.json").symlink_to(Path(index_path).resolve())
         (ws / "scenes" / name / "data").symlink_to(Path(data_dir).resolve())
-        for fname in ("FIELDS.md", "logkit.py", "check.py", "hunt.py", "complete.py"):
+        for fname in ("FIELDS.md", "logkit.py", "check.py", "hunt.py", "complete.py", "answer.py"):
             shutil.copy(WS_ASSETS / fname, ws / fname)
         (ws / "answers").mkdir()
         (ws / "work").mkdir()
@@ -508,7 +534,7 @@ class BlackboardAgents:
         budget = (f"本次最多 {minutes:.0f} 分钟（超出会被强制终止）；"
                   f"全部 {self.n_scenes} 个场景共用 {self.limit_yuan:g} 元。")
         explore = ("先读 TASK.md 和 shared/BLACKBOARD.md。没有任何参考答案：先跑 hunt.py novel，按倒三角锁定攻击链后"
-                   "立刻写第一版答案（用 check.py 校验）并写 notes.md，再用剩余时间查漏改进；"
+                   "立刻用 answer.py 清单构建第一版答案（用 check.py 校验）并写 notes.md，再用剩余时间查漏改进；"
                    "最后一次合法写入就是最终答案。")
         if role == "A":
             return f"请完成场景 {name}：" + budget + explore
@@ -520,8 +546,9 @@ class BlackboardAgents:
             return f"请完成场景 {name}（前两轮没有产出可用答案）：" + budget + explore
         return (f"请裁决场景 {name}：先读 TASK.md、JUDGE.md、compare.md、shared/BLACKBOARD.md。"
                 f"draft_a.json / draft_b.json 是两位分析员互不知情、各自独立给出的答案（没有标准答案）；"
-                f"answers/{name}.json 里已放好两者的并集。按 JUDGE.md 的流程核实、取舍，在并集基础上修改"
-                f"（每次写入都必须是完整答案，check.py 校验），最后把 notes.md 整体重写成 4 行。" + budget)
+                f"answers/{name}.json 里已放好物理并集与保底战术前三。按 JUDGE.md 核实、取舍，"
+                f"用 answer.py 清单明确增删（每次写入都必须是完整答案，check.py 校验），"
+                f"最后把 notes.md 整体重写成 4 行。" + budget)
 
     def _consume(self, stream, run_cost):
         pin_price, pout_price = price_for(self.model)
@@ -661,7 +688,7 @@ class BlackboardAgents:
                 fb = a or b
             try:
                 index = json.loads(Path(index_path).read_text(encoding="utf-8"))
-                self.reports[name] = compare_report(name, a, b, index)
+                self.reports[name] = compare_report(name, a, b, index, fallback=fb)
                 del index
             except Exception as exc:
                 self.reports[name] = f"# 对比生成失败：{exc}\n"

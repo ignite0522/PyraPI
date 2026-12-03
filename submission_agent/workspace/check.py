@@ -47,7 +47,7 @@ def check_scene(scene, verbose=True):
     unknown = [i for i in ids if not isinstance(i, str) or i not in idx]
     if unknown:
         errors.append(f"{len(unknown)} IDs not in this scene's index, e.g. {unknown[:3]}")
-    idset = set(ids)
+    idset = {i for i in ids if isinstance(i, str)}
     for tactic, vals in ta.items():
         if not isinstance(tactic, str) or not TA_RE.fullmatch(tactic):
             errors.append(f"bad tactic key {tactic!r}")
@@ -64,6 +64,8 @@ def check_scene(scene, verbose=True):
         if any(v not in idset for v in seq[:3]):
             warnings.append(f"{tactic}: evidence IDs missing from physical_id_set")
     n = len(idset)
+    if n > 400:
+        errors.append(f"{n} records exceeds the controller's 400-record limit")
     if n == 0:
         warnings.append("empty answer (scores 0 if the scene has an attack)")
     if n > 150:

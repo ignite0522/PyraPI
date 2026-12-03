@@ -20,7 +20,7 @@
   第 1 层  宽规则召回   hunt.py run   规则自己写；label 用"聚合键"；命中落盘，屏幕只看统计
   第 2 层  看长尾/抽读  hunt.py 摘要里的"长尾 label"（≤3 条）最可疑；peek 只读一小部分
   第 3 层  收紧/补规则  围绕可疑点（同主机、同进程树、同用户、同时间窗、同 IP）写新规则追溯
-  第 4 层  落答案       hunt.py ids 导出 ID → 脚本合成 answers/{SCENE}.json → check.py
+  第 4 层  落答案       hunt.py ids 导出 ID → answer.py 按清单构建答案 → check.py
 ```
 
 **怎么写规则**（放 `work/rules/`）：
@@ -106,7 +106,7 @@ def match(fp, raw, f):            # f = logkit.fields(fp, raw)，已解析好的
 它只从已选进程端点和成功登录出发，在全时段寻找生命周期端点、同一动作的跨源对应，候选落到
 `work/hits/completion.jsonl`，**不修改答案，也不证明候选属于攻击**。用
 `python3 hunt.py peek {SCENE} completion --n 8` 查看，依据候选的实例字段写定向补充规则，
-核实后合入 ID，再跑 `check.py`；拒绝的候选在 `work/coverage.md` 简记原因。
+核实后用 `answer.py` 合入 ID，再跑 `check.py`；拒绝的候选在 `work/coverage.md` 简记原因。
 进程退出可以比攻击动作晚数小时，不要只查最初的短时间窗；优先用 GUID/objectID 区分 PID 复用。
 但不要因此收进该 PID 全时段的 DLL 加载、文件或网络活动，这些仍须独立行为证据。
 工具报告为零只表示没有找到保守匹配，不能替代其他步骤和日志源的人工查漏。
@@ -128,6 +128,35 @@ scenes/{SCENE}/data/              # 原始日志（只读）
 ```
 
 所有 ID 必须来自本场景 `Label_Index.json`，原样拷贝（用 `hunt.py ids` 导出，不要手抄）。可以反复覆盖。
+
+### 按索引构建答案，避免找到证据却写丢
+
+优先写 `work/answer.manifest.json`，让工具完成增删、校验和原子写入，不要自己重写日志读取器：
+
+```json
+{
+  "add": [{"ids_file": "work/selected.ids"}],
+  "ta_physical_ids": {"TA0002": ["pr-..."], "TA0005": ["pr-..."]}
+}
+```
+
+运行 `python3 answer.py {SCENE} work/answer.manifest.json`，再 `python3 check.py {SCENE}`。
+清单的路径都相对工作区。修改现有答案时加 `"base": "answers/{SCENE}.json"`；
+`add` / `remove` 是来源列表，每项选用 `ids`（ID 数组）、`ids_file` 或 `hits`（命中集名）。
+`hits` 必须同时给 `"rule": "work/rules/keep.py"`，由你写 `match(fp, raw, f)` 核实；
+例如补全用 `{"hits": "completion", "rule": "work/rules/keep.py"}`。
+规则只在该候选集上运行，字段 `f` 由索引对应的完整记录重新解析，异常会中止，不会静默丢记录。
+
+**XML 的 linenumber 是第 N 个 Event，bash 是第 N 个时间戳分组，不是文本行号。**
+按路径/命令筛选时比较 `f.get("file")`、`f.get("cmd")` 等解析值，不要拿未转义路径去匹配 JSON 原文。
+自写脚本可 `import answer`，`answer.load_records(scene, ids)` 返回 `{id, fp, n, raw, f}` 列表；
+或 `answer.select_ids(scene, ids, match)`，禁止 `readlines()[linenumber-1]` 定位 XML/bash。
+
+`ta_physical_ids` 若提供就完整替换，否则继承 base；每项最多 **3 个不同 ID**，并且必须在最终物理集合中。
+删除某条战术证据时同时调整战术列表。工具不会自动把候选塞进前三，也不会自动增加攻击记录。
+可加 `"expect_total": N` 断言最终条数，或先加 `--dry-run` 检查。
+每次查看 `work/answer.report.json` 中的 `added_ids` / `removed_ids` 是否符合你的决定；
+未知 ID、缺失原记录、规则异常或断言失败都不会覆盖旧答案。不要在答案目录放清单或报告。
 
 **notes.md = 写上黑板的总结摘要**（给后续场景看，4 行、大约 300 字；程序只取前 400 字，超出部分自动截掉，
 **不用自己数字数、不要为了压字数反复重写**；不要写记录 ID，不要写过程）。交出第一版答案后写一次，结束前再整体重写一次：
@@ -192,6 +221,7 @@ scenes/{SCENE}/data/              # 原始日志（只读）
 - `python3 hunt.py ids {SCENE} r1 [--label L] [--grep 正则] [--out work/x.ids]`：导出 ID（只打印数量）
 - `python3 hunt.py seed {SCENE} answers/{SCENE}.json`：把你自己的答案变成命中集，方便复查
 - `python3 complete.py {SCENE} answers/{SCENE}.json [--name completion] [--max-candidates 200]`：已选实例的保守查漏候选，不改答案
+- `python3 answer.py {SCENE} work/answer.manifest.json [--dry-run]`：按 PI 的选择构建答案，校验增删并原子发布
 - `python3 logkit.py record {SCENE} <ID>...`：精简查看几条记录（`--raw` 看原文，慎用）
 - 脚本中：`import logkit`；`logkit.iter_records(场景, filepath)` 产出 `(ID, N, 原文)`；
   `logkit.fields(filepath, 原文)` 得到规范字段；`logkit.brief(原文)` 一行精简视图

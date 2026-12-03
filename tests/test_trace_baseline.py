@@ -92,6 +92,8 @@ class TraceBaselineTests(unittest.TestCase):
         self.fixture_file("ws-example-A/work/coverage.md", "coverage")
         self.fixture_file("ws-example-A/work/make_answer.py", "print('answer builder')\n")
         self.fixture_file("ws-example-A/work/completion.report.json", '{"candidates": 2}')
+        self.fixture_file("ws-example-A/work/answer.manifest.json", '{"expect_total": 1}')
+        self.fixture_file("ws-example-A/work/answer.report.json", '{"added_ids": ["pr-one"]}')
         self.fixture_file("ws-example-A/.agent/models.json", "SENSITIVE_CONFIG_SENTINEL")
         self.fixture_file("ws-example-A/work/hits/large.jsonl", "RAW_LOG_SENTINEL")
         self.fixture_file("ws-example-A/environment.txt", "ENV_SENTINEL")
@@ -116,6 +118,10 @@ class TraceBaselineTests(unittest.TestCase):
                          ["work/make_answer.py"])
         self.assertEqual(
             self.read_json("scenes/example/A/work/completion.report.json"), {"candidates": 2})
+        self.assertEqual(
+            self.read_json("scenes/example/A/work/answer.manifest.json"), {"expect_total": 1})
+        self.assertEqual(
+            self.read_json("scenes/example/A/work/answer.report.json"), {"added_ids": ["pr-one"]})
         self.assertEqual((self.trace_root / "shared/BLACKBOARD.md").read_text(), "global notes")
         content = "\n".join(p.read_text() for p in self.trace_root.rglob("*") if p.is_file())
         for sentinel in ("SENSITIVE_CONFIG_SENTINEL", "RAW_LOG_SENTINEL",
