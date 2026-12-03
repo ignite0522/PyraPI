@@ -40,6 +40,8 @@ def match(fp, raw, f):            # f = logkit.fields(fp, raw)，已解析好的
 - `f` 的常用字段（缺的字段就是不适用，`f.get(k)` 返回 None）：
   - 通用：`src`(ecar/security/sysmon/zeek:xx/syslog/web/bash)、`host`、`event`、`ts`、`user`
   - 进程：`pid`、`ppid`、`image`、`cmd`、`parent`；`target_pid`、`target_image`、`granted_access`（打开/注入别的进程）
+  - 实例：Sysmon 的 `process_guid`、`parent_process_guid`、`target_process_guid`；eCAR 的 `object_id`、`actor_id`
+    （对象 ID 不一定是进程，必须结合事件类型）；Zeek 的 `uid`、`fuid`、`conn_uids`、`cert_chain_fuids`
   - 文件：`file`；注册表：`reg_key`、`reg_value`
   - 网络：`src_ip`、`src_port`、`dst_ip`、`dst_port`、`proto`、`service`、`query`、`uri`、`method`、
     `sni`、`cert_issuer`、`cert_serial`、`fingerprint`、`status`、`ua`、`bytes_out`、`bytes_in`、`duration`
@@ -48,6 +50,9 @@ def match(fp, raw, f):            # f = logkit.fields(fp, raw)，已解析好的
   - 所有原始字段仍在 `f["_"]` 里。详见 `FIELDS.md`。
 - **如果不确定某类日志有哪些字段**，跑 `python3 hunt.py schema {SCENE}`：它列出每类事件的条数、`f` 里可用的规范字段、
   以及**还没映射的原始字段（带样例值）**。发现关键字段没映射时，用 `f["_"].get("原始字段名")` 或直接搜原文。
+- 摘要不是全部命中：用 `schema --source security --event 4624` 定向看字段，
+  用 `labels {SCENE} r1 --label 关键词` 找被摘要截掉的聚合键，再按完整 label 抽读或导出；
+  `labels`、`schema` 支持 `--offset/--limit`，`peek` 支持 `--offset/--n`。
 - `hunt.py run` 输出强制截断到约 4000 字符，规则太宽不会多花钱。同一模式的重复记录已折叠（x37），不要逐条读。
 - 前面场景存进 `shared/tools/` 的规则可以直接 `hunt.py run {SCENE} shared/tools/xxx.py` 复用。
 
@@ -95,6 +100,16 @@ def match(fp, raw, f):            # f = logkit.fields(fp, raw)，已解析好的
 
 **节奏**：锁定攻击链、收齐记录后**立刻写第一版答案**并 `check.py` 校验（被强制终止时最后一次合法写入就是最终答案，
 没写就是 0 分）；之后再用剩余预算查漏：补漏掉的步骤、删误报、修战术，每次改完都覆盖写答案。
+
+**首版答案有效后，做一次实例级查漏**：
+`python3 complete.py {SCENE} answers/{SCENE}.json --name completion`。
+它只从已选进程端点和成功登录出发，在全时段寻找生命周期端点、同一动作的跨源对应，候选落到
+`work/hits/completion.jsonl`，**不修改答案，也不证明候选属于攻击**。用
+`python3 hunt.py peek {SCENE} completion --n 8` 查看，依据候选的实例字段写定向补充规则，
+核实后合入 ID，再跑 `check.py`；拒绝的候选在 `work/coverage.md` 简记原因。
+进程退出可以比攻击动作晚数小时，不要只查最初的短时间窗；优先用 GUID/objectID 区分 PID 复用。
+但不要因此收进该 PID 全时段的 DLL 加载、文件或网络活动，这些仍须独立行为证据。
+工具报告为零只表示没有找到保守匹配，不能替代其他步骤和日志源的人工查漏。
 
 ## 三、输入与输出
 
@@ -170,11 +185,13 @@ scenes/{SCENE}/data/              # 原始日志（只读）
 ## 六、工具
 
 - `python3 hunt.py novel {SCENE}`：攻击线索（新落地被执行/加载的文件、罕见程序、直连外部 IP、自签名证书）
-- `python3 hunt.py schema {SCENE} [--bare]`：每类事件的条数、`f` 可用的规范字段、未映射的原始字段及样例值
+- `python3 hunt.py schema {SCENE} [--source 来源] [--event 事件] [--offset 0] [--limit 10] [--bare]`：来源清单和分页字段详情
 - `python3 hunt.py run {SCENE} work/rules/r1.py [--files 子串] [--show 3] [--rare 8]`：跑规则，命中存 `work/hits/r1.jsonl`
-- `python3 hunt.py peek {SCENE} r1 [--label L] [--grep 正则] [--n 10]`：只读命中集的一部分
+- `python3 hunt.py labels {SCENE} r1 [--label 子串] [--grep label正则] [--offset 0] [--limit 20]`：定位摘要未显示的聚合键
+- `python3 hunt.py peek {SCENE} r1 [--label L] [--grep 原文正则] [--offset 0] [--n 10]`：带 ID 抽读命中集；label 为完整值
 - `python3 hunt.py ids {SCENE} r1 [--label L] [--grep 正则] [--out work/x.ids]`：导出 ID（只打印数量）
 - `python3 hunt.py seed {SCENE} answers/{SCENE}.json`：把你自己的答案变成命中集，方便复查
+- `python3 complete.py {SCENE} answers/{SCENE}.json [--name completion] [--max-candidates 200]`：已选实例的保守查漏候选，不改答案
 - `python3 logkit.py record {SCENE} <ID>...`：精简查看几条记录（`--raw` 看原文，慎用）
 - 脚本中：`import logkit`；`logkit.iter_records(场景, filepath)` 产出 `(ID, N, 原文)`；
   `logkit.fields(filepath, 原文)` 得到规范字段；`logkit.brief(原文)` 一行精简视图

@@ -34,6 +34,11 @@ python3 hunt.py seed {SCENE} draft_b.json --name b
    读过原文、**有明确证据**说明它是与攻击链无关的背景（别的主机/账号、跨多天反复出现的运维）时才删。
    算账：错删一条可能让一个攻击步骤失去全部证据（约 −3～−6 分），多留一条误报约 −1 分——拿不准就留。
 3. **补漏**：拿 `hunt.py novel {SCENE}` 的线索对照，看有没有两人都漏掉的步骤。
+4. **实例端点查漏**：运行 `python3 complete.py {SCENE} answers/{SCENE}.json --name completion`，
+   用 `python3 hunt.py peek {SCENE} completion --n 8` 核实候选，并写定向补充规则。
+   同一实例的退出可能晚数小时；优先核对 GUID/objectID，防止 PID 复用。
+   候选只是同实例/同登录的对应关系，不是攻击标签，不要直接全量合入，也不要扩成该 PID 的全部 DLL/文件/网络活动。
+   工具不修改答案；查漏完成后覆盖写答案并校验。
 
 ## 四、裁决（不同的链时）
 

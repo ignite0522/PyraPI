@@ -10,7 +10,9 @@
   `outcome`、`registry_key`、`registry_value`、`target_pid`、`target_image_path`、`granted_access`。
 - 规范字段（`logkit.fields()`）：`user`、`image`、`cmd`、`parent`、`file`、`reg_key`、`reg_value`、
   `logon_id`、`session_id`、`logon_type`、`outcome`、`target_pid`、`target_image`、`granted_access`、
-  `src_ip`、`src_port`、`dst_ip`、`dst_port`、`proto`。
+  `src_ip`、`src_port`、`dst_ip`、`dst_port`、`proto`、`object_id`、`actor_id`。
+- `object_id`/`actor_id` 保留原始 `objectID`/`actorID`；只有 PROCESS 事件的 objectID 才能直接当进程实例标识。
+  `logon_type` 优先来自 `session_type`，缺失时用 `logon_type`。
 - 拿不准就用 `python3 hunt.py schema <场景>` 看本场景实际有哪些字段。
 - grep 例：`grep -F '"action":"CREATE"' data/<host>/ecar.json | grep -iE 'downloads|\\.cmd|appdata' | head`
 - 进程链：用 `pid`/`ppid` 串父子；用 `image_path`/`parent_image_path` 看谁启动谁。
@@ -23,6 +25,9 @@
 - Security 关键 EventID：4624 登录、4688 进程创建（镜像在 `NewProcessName`、pid 在 `NewProcessId`）、
   4689 进程退出、4672 特权登录、7045 服务安装。
 - Sysmon 关键 EventID：1 进程创建、3 网络连接、7 镜像加载、11 文件创建、22 DNS。
+- 规范实例字段：`process_guid`、`parent_process_guid`、`target_process_guid`。
+  Sysmon 8/10 的 `pid` 是 `SourceProcessId`，目标进程用 `target_pid`；不要混淆源和目标。
+  规范 `ts` 是 UTC 秒，无时区输入按 UTC 处理；`f["_"]` 仍保留原始业务字段值。
 - grep 例：`grep -iE 'CommandLine|NewProcessName' data/<host>/windows_event_security.xml | grep -iE 'copy /y|adfs|\\.vbs' | head`
 
 ## Zeek（`<sensor>/conn.json dns.json http.json ssl.json x509.json files.json …`，JSONL）
@@ -30,6 +35,8 @@
 - `query`（DNS 名）、`host`+`uri`（HTTP）、`server_name`（TLS SNI）；
 - x509：`certificate.subject`（`CN=<IP>` 常是自签名 C2）、`certificate.issuer`；
 - files：`fuid`、`conn_uids`（关联到 conn 的 uid）。
+- 规范关联字段：`uid`、`fuid`、`conn_uids`、`cert_chain_fuids`、`client_cert_chain_fuids`、
+  `orig_fuids`、`resp_fuids`、`parent_fuid`。列表保持列表，不要转成字符串去比较。
 - grep 例：`grep -F '"id.resp_p":443' data/<sensor>/conn.json | head`；`grep -i 'CN=' data/<sensor>/x509.json | head`
 
 ## Linux Syslog（`<host>/syslog.log`，单行文本）

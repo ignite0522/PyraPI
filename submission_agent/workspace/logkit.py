@@ -22,9 +22,12 @@ CLI:
     python3 logkit.py id     <scene> <filepath> <N># ID of the N-th record of a file
 """
 import json
+import math
 import os
 import re
 import sys
+from datetime import datetime, timezone
+from html import unescape
 from pathlib import Path
 
 WS = Path(os.environ.get("PYRAPI_WS", Path(__file__).resolve().parent))
@@ -174,6 +177,9 @@ XML_MAP = {
     "target_host": ("TargetServerName",),
     "granted_access": ("GrantedAccess",),
     "reg_value": ("Details",),
+    "process_guid": ("SourceProcessGuid", "SourceProcessGUID", "ProcessGuid", "ProcessGUID"),
+    "parent_process_guid": ("ParentProcessGuid", "ParentProcessGUID"),
+    "target_process_guid": ("TargetProcessGuid", "TargetProcessGUID"),
 }
 ECAR_MAP = {
     "user": ("principal",),
@@ -185,13 +191,15 @@ ECAR_MAP = {
     "direction": ("direction",),
     "logon_id": ("logon_id",),
     "session_id": ("session_id",),
-    "logon_type": ("session_type",),
+    "logon_type": ("session_type", "logon_type"),
     "outcome": ("outcome",),
     "target_pid": ("target_pid",),
     "target_image": ("target_image_path",),
     "granted_access": ("granted_access",),
     "reg_key": ("registry_key",),
     "reg_value": ("registry_value",),
+    "object_id": ("objectID",),
+    "actor_id": ("actorID",),
 }
 ZEEK_MAP = {
     "src_ip": ("id.orig_h",),
@@ -223,6 +231,14 @@ ZEEK_MAP = {
     "host_name": ("host_name",),
     "machine": ("machine",),
     "compile_ts": ("compile_ts",),
+    "uid": ("uid",),
+    "fuid": ("fuid",),
+    "conn_uids": ("conn_uids",),
+    "cert_chain_fuids": ("cert_chain_fuids",),
+    "client_cert_chain_fuids": ("client_cert_chain_fuids",),
+    "orig_fuids": ("orig_fuids",),
+    "resp_fuids": ("resp_fuids",),
+    "parent_fuid": ("parent_fuid",),
 }
 CONSUMED = set()
 for _t in (XML_MAP, ECAR_MAP, ZEEK_MAP):
@@ -233,9 +249,12 @@ CONSUMED.update({
     "timestamp_ms", "hostname", "object", "action", "pid", "ppid", "image_path", "parent_image_path",
     "command_line", "file_path", "module_path",
     # XML process ids and time
-    "ProcessId", "NewProcessId", "ParentProcessId", "SystemTime",
+    "ProcessId", "ProcessID", "NewProcessId", "ParentProcessId", "TargetProcessId",
+    "SourceProcessId", "SourceProcessID", "SystemTime",
     # zeek time
     "ts", "host",
+    # x509 uses id for the certificate's file identifier
+    "id",
 })
 NORM_KEYS = {"src", "host", "event", "ts", "user", "pid", "ppid", "image", "cmd", "parent", "file",
              "src_ip", "src_port", "dst_ip", "dst_port", "query", "uri", "sni", "status", "ua", "msg",
@@ -243,13 +262,24 @@ NORM_KEYS = {"src", "host", "event", "ts", "user", "pid", "ppid", "image", "cmd"
              "logon_id", "session_id", "logon_type", "outcome", "proto", "direction", "service",
              "reg_key", "reg_value", "host_name", "cert_issuer", "cert_serial", "fingerprint",
              "mime", "bytes_out", "bytes_in", "duration", "conn_state", "qtype", "answers", "rcode",
-             "assigned_addr", "mac", "machine", "compile_ts", "method"}
+             "assigned_addr", "mac", "machine", "compile_ts", "method",
+             "process_guid", "parent_process_guid", "target_process_guid", "object_id", "actor_id",
+             "uid", "fuid", "conn_uids", "cert_chain_fuids", "client_cert_chain_fuids",
+             "orig_fuids", "resp_fuids", "parent_fuid"}
 
 
 def _int(v):
     try:
         return int(v, 16) if isinstance(v, str) and v.lower().startswith("0x") else int(v)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def _float(v):
+    try:
+        number = float(v)
+        return number if not isinstance(v, bool) and math.isfinite(number) else None
+    except (TypeError, ValueError, OverflowError):
         return None
 
 
@@ -264,10 +294,17 @@ def _apply(out, d, table, ints=()):
 
 
 def _iso(ts):
+    if not isinstance(ts, str):
+        return None
     try:
-        from datetime import datetime
-        return datetime.fromisoformat(ts.replace("Z", "+00:00")[:26] + ("+00:00" if ts.endswith("Z") else "")).timestamp()
-    except Exception:
+        text = ts.strip()
+        if text.endswith(("Z", "z")):
+            text = text[:-1] + "+00:00"
+        value = datetime.fromisoformat(text)
+        if value.tzinfo is None:
+            value = value.replace(tzinfo=timezone.utc)
+        return _float(value.timestamp())
+    except (TypeError, ValueError, OverflowError, OSError):
         return None
 
 
@@ -280,6 +317,9 @@ def fields(fp, raw):
     src_ip/src_port, dst_ip/dst_port (int)          query, uri, method, sni, status, ua, msg
     logon_id, session_id, logon_type, outcome      target_pid, target_image, target_user, target_host
     reg_key, reg_value, service, proto             bytes_out/bytes_in, duration, conn_state, mime
+    process_guid, parent_process_guid, target_process_guid (XML process identities)
+    object_id, actor_id (eCAR object identities; object_id is not always a process)
+    uid, fuid, conn_uids, cert_chain_fuids, client_cert_chain_fuids, orig_fuids, resp_fuids, parent_fuid
     _      every original field, flattened (XML Data Name=value, JSON leaves)
     Never raises; unparseable records give {"src": ..., "host": ..., "msg": raw[:500]}.
     All raw names read here are listed in logkit.CONSUMED; `hunt.py schema <scene>` uses that
@@ -294,21 +334,26 @@ def fields(fp, raw):
     try:
         if name.endswith(".xml"):
             d = {k: v.strip() for k, v in _DATA_RE.findall(raw)}
+            # Normalize XML entities without changing the original values exposed in _.
+            xml_values = {k: unescape(v) for k, v in d.items()}
             tags = dict(_TAG_RE.findall(raw))
             out.update(src="sysmon" if "sysmon" in name else "security", event=tags.get("EventID", ""), _=d)
             m = _TIME_RE.search(raw)
             if m:
                 out["ts"] = _iso(m.group(1))
-            _apply(out, d, XML_MAP, ints=("src_port", "dst_port", "pid", "ppid", "target_pid"))
+            _apply(out, xml_values, XML_MAP, ints=("src_port", "dst_port", "pid", "ppid", "target_pid"))
             # backward compatible: Sysmon 8/10 target process also stays in `file`
             if "file" not in out and out.get("target_image"):
                 out["file"] = out["target_image"]
             # 4688: ProcessId is the CREATOR (= parent) of NewProcessId
             ppid_src = ("ParentProcessId", "ProcessId") if out["event"] == "4688" else ("ParentProcessId",)
-            for key, src in (("pid", ("NewProcessId", "ProcessId", "ProcessID")),
+            pid_src = ("NewProcessId", "ProcessId", "ProcessID")
+            if out["src"] == "sysmon" and out["event"] in ("8", "10"):
+                pid_src = ("SourceProcessId", "SourceProcessID") + pid_src
+            for key, src in (("pid", pid_src),
                              ("ppid", ppid_src), ("target_pid", ("TargetProcessId",))):
                 for k in src:
-                    v = _int(d.get(k))
+                    v = _int(xml_values.get(k))
                     if v is not None:
                         out[key] = v
                         break
@@ -318,8 +363,9 @@ def fields(fp, raw):
             if "object" in d and "action" in d:          # eCAR
                 obj, act = d.get("object"), d.get("action")
                 out.update(src="ecar", event=f"{obj}/{act}")
-                if d.get("timestamp_ms") not in (None, ""):
-                    out["ts"] = _int(d["timestamp_ms"]) / 1000.0 if _int(d["timestamp_ms"]) else None
+                timestamp_ms = _float(d.get("timestamp_ms"))
+                if timestamp_ms is not None:
+                    out["ts"] = timestamp_ms / 1000.0
                 _apply(out, d, ECAR_MAP, ints=("pid", "ppid", "dst_port", "src_port",
                                                "target_pid", "bytes_out", "bytes_in"))
                 for key, src in (("pid", ("pid",)), ("ppid", ("ppid",))):
@@ -336,21 +382,16 @@ def fields(fp, raw):
             else:                                        # Zeek
                 log = name[:-5]
                 out.update(src="zeek:" + log, event=log)
-                if d.get("ts") not in (None, ""):
-                    try:
-                        out["ts"] = float(d["ts"])
-                    except (TypeError, ValueError):
-                        pass
+                out["ts"] = _float(d.get("ts"))
                 _apply(out, d, ZEEK_MAP, ints=("bytes_out", "bytes_in"))
+                if log == "x509" and "fuid" not in out:
+                    _apply(out, d, {"fuid": ("id",)})
                 out["query"] = out.get("query") or d.get("host")
         elif name.endswith(".bash_history"):
             lines = raw.split("\n")
             out.update(src="bash", event="cmd", user=name[: -len(".bash_history")],
                        cmd="; ".join(lines[1:]))
-            try:
-                out["ts"] = float(lines[0].lstrip("#"))
-            except ValueError:
-                pass
+            out["ts"] = _float(lines[0].lstrip("#"))
         elif "syslog" in name:
             m = _SYSLOG_RE.match(raw)
             out.update(src="syslog", event="syslog")
@@ -364,7 +405,6 @@ def fields(fp, raw):
             out.update(src="web", event="http")
             if m:
                 try:
-                    from datetime import datetime
                     out["ts"] = datetime.strptime(m.group(3), "%d/%b/%Y:%H:%M:%S %z").timestamp()
                 except ValueError:
                     pass

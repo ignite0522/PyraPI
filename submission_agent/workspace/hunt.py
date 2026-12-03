@@ -16,15 +16,17 @@ Commands:
         -> writes work/hits/<rule>.jsonl, prints the most common labels, the LONG-TAIL labels
            (<=3 hits), warnings for too-coarse labels / parse failures, and samples
            (long-tail labels first; near-duplicates folded, with counts)
-    python3 hunt.py peek <scene> <rule> [--label L] [--grep REGEX] [--n 10] [--width 400]
-        -> read part of a previous hit set
+    python3 hunt.py peek <scene> <rule> [--label L] [--grep REGEX] [--offset 0] [--n 10]
+        -> read part of a previous hit set, including record IDs
+    python3 hunt.py labels <scene> <rule> [--label TEXT] [--grep REGEX] [--offset 0] [--limit 30]
+        -> count labels in a previous hit set; filter label names by substring or regex
     python3 hunt.py novel <scene>
         -> leads: files created then executed/loaded, binaries run only 1-2 times,
            external endpoints contacted by a single host, self-signed CN=<IP> certificates
-    python3 hunt.py schema <scene> [--bare]
-        -> one line per event type: record count, normalized fields f carries, and the raw
-           fields that are NOT mapped yet (with sample values); --bare lists only event
-           types where f carries nothing beyond src/host/event/ts
+    python3 hunt.py schema <scene> [--bare] [--source SRC] [--event EVENT] [--offset 0] [--limit 8]
+        -> compact source/event counts, then a page of normalized and unmapped fields;
+           source/event filters are exact; --bare selects event types where f carries
+           nothing beyond src/host/event/ts
     python3 hunt.py seed <scene> <answer.json> [--name mine]
         -> turn an answer file (e.g. answers/<scene>.json) into a hit set (label = tactic or "-"),
            prints the same summary as run; then peek/ids work on it
@@ -82,6 +84,24 @@ class Out:
         self.used += len(text) + 1
 
 
+def _print_page(out, lines, offset, total, limit, unit, option="--limit"):
+    """Reserve the continuation line so the next offset cannot skip unseen rows."""
+    footer = f"(本页 {len(lines)} {unit}；下一页 --offset {offset + len(lines)} {option} {limit})"
+    available = out.cap - out.used - len(footer) - 1
+    shown = 0
+    for line in lines:
+        if len(line) + 1 > available:
+            if shown or available < 30:
+                break
+            suffix = " ...（单行已缩短）"
+            line = line[:available - len(suffix) - 1] + suffix
+        out(line)
+        available -= len(line) + 1
+        shown += 1
+    next_page = f"；下一页 --offset {offset + shown} {option} {limit}" if offset + shown < total else ""
+    out(f"(本页 {shown} {unit}{next_page})")
+
+
 def _load_rule(path):
     spec = importlib.util.spec_from_file_location("rule", path)
     mod = importlib.util.module_from_spec(spec)
@@ -123,7 +143,7 @@ def cmd_run(a):
                 total += 1
                 by_label[label] += 1
                 by_file[fp] += 1
-                fh.write(json.dumps({"id": rid, "fp": fp, "n": n, "label": label, "raw": raw[:2000]},
+                fh.write(json.dumps({"id": rid, "fp": fp, "n": n, "label": label, "raw": raw},
                                     ensure_ascii=False) + "\n")
                 g = groups[label]
                 sig = _sig(raw)
@@ -155,6 +175,10 @@ def cmd_run(a):
     if errors and errors > 0.01 * max(1, total + errors):
         warn.append(f"match 抛异常 {errors} 次，规则有 bug，先修（可在 match 里 try/except 后返回 None）")
     if by_label:
+        if len(by_label) > 50:
+            warn.append(f"label 过多（{len(by_label)} 个），摘要不能列全；用 "
+                        f"labels {a.scene} {name} --label 子串 / --grep REGEX 筛选，"
+                        "再用 --offset / --limit 翻页")
         top, top_n = by_label.most_common(1)[0]
         if top_n > 2000 and top_n > 0.4 * total:
             warn.append(f"label [{top}] 独占 {top_n} 条：label 太粗/规则太宽，改成聚合键（如 主机|进程、目的IP:端口）或收紧条件")
@@ -306,20 +330,47 @@ def cmd_schema(a):
                         and k not in logkit.CONSUMED and not _SCHEMA_NOISE.match(k):
                     st["raw"][k] = str(v)[:40]
     out = Out()
-    bare = [(k, st) for k, st in stats.items()
-            if not (st["norm"] - {"src", "host", "event", "ts"})]
+    bare = {k for k, st in stats.items()
+            if not (st["norm"] - {"src", "host", "event", "ts"})}
     out(f"schema {a.scene}: {total} 条记录，{len(stats)} 类事件；"
         f"其中 {len(bare)} 类没有任何规范字段（Pi 只能读原文或 f['_']）")
-    out("（每行：条数 | 事件 | f 里可用的规范字段 | 未映射的原始字段(样例值)）")
-    for (src, ev), st in sorted(stats.items(), key=lambda x: -x[1]["n"]):
-        if a.bare and (src, ev) not in dict(bare):
-            continue
+    selected = [
+        (key, st) for key, st in stats.items()
+        if (not a.bare or key in bare)
+        and (not a.source or key[0] == a.source)
+        and (not a.event or key[1] == a.event)
+    ]
+    selected.sort(key=lambda item: (-item[1]["n"], item[0]))
+    sources = collections.defaultdict(list)
+    for (src, ev), st in selected:
+        sources[src].append((ev, st["n"]))
+    source_order = sorted(sources, key=lambda src: (sum(n for _, n in sources[src]), src))
+    out("来源概览（条数/事件类数）: " + (", ".join(
+        f"{src}={sum(n for _, n in sources[src])}/{len(sources[src])}"
+        for src in source_order) or "-"))
+    out("事件目录（可用 --source / --event 精确筛选）:")
+    inventory_width = max(60, min(280, 1200 // max(1, len(sources))))
+    for src in source_order:
+        entries = [f"{src}|{ev}={n}" for ev, n in sorted(sources[src], key=lambda item: (item[1], item[0]))]
+        visible = []
+        for entry in entries:
+            if visible and len(", ".join(visible + [entry])) > inventory_width:
+                break
+            visible.append(entry)
+        suffix = f" ...（另 {len(entries) - len(visible)} 类）" if len(visible) < len(entries) else ""
+        out("  " + ", ".join(visible) + suffix)
+    page = selected[a.offset:a.offset + a.limit]
+    out(f"字段详情：匹配 {len(selected)} 类，offset={a.offset}，每页最多 {a.limit} 类；"
+        "长行可减小 --limit")
+    lines = []
+    for (src, ev), st in page:
         norm = sorted(st["norm"] - {"src", "host", "event", "ts"})
         miss = dict(st["raw"])
         line = f"{st['n']:>7} | {src}|{ev} | f: {','.join(norm) or '-'}"
         if miss:
             line += " | 未映射: " + ", ".join(f"{k}={v!r}" for k, v in list(miss.items())[:a.width])
-        out(line)
+        lines.append(line)
+    _print_page(out, lines, a.offset, len(selected), a.limit, "类")
     return 0
 
 
@@ -345,7 +396,7 @@ def cmd_seed(a):
             by_label[lab] += 1
             by_file[fp] += 1
             fh.write(json.dumps({"id": rid, "fp": fp, "n": int(idx[rid]["linenumber"]), "label": lab,
-                                 "raw": raw[:2000]}, ensure_ascii=False) + "\n")
+                                 "raw": raw}, ensure_ascii=False) + "\n")
             g = groups[lab]
             sig = _sig(raw)
             if sig in g:
@@ -363,30 +414,57 @@ def cmd_seed(a):
     return 0
 
 
-def _select(a):
+def _hits(a):
     src = HITS / f"{Path(a.rule).stem}.jsonl"
     if not src.exists():
         raise SystemExit(f"没有 {src}；先 run")
-    rx = re.compile(a.grep, re.I) if a.grep else None
     with src.open(encoding="utf-8") as fh:
         for line in fh:
-            h = json.loads(line)
-            if a.label and h["label"] != a.label:
-                continue
-            if rx and not rx.search(h["raw"]):
-                continue
-            yield h
+            yield json.loads(line)
+
+
+def _select(a):
+    rx = re.compile(a.grep, re.I) if a.grep else None
+    for h in _hits(a):
+        if a.label and h["label"] != a.label:
+            continue
+        if rx and not rx.search(h["raw"]):
+            continue
+        yield h
+
+
+def cmd_labels(a):
+    by_label = collections.Counter(h["label"] for h in _hits(a))
+    rx = re.compile(a.grep, re.I) if a.grep else None
+    needle = (a.label or "").casefold()
+    selected = sorted(
+        ((label, count) for label, count in by_label.items()
+         if needle in label.casefold() and (not rx or rx.search(label))),
+        key=lambda item: (-item[1], item[0]),
+    )
+    page = selected[a.offset:a.offset + a.limit]
+    out = Out()
+    out(f"labels {Path(a.rule).stem}: 共 {len(by_label)} 个 label / {sum(by_label.values())} 条；"
+        f"匹配 {len(selected)} 个 label / {sum(n for _, n in selected)} 条，"
+        f"offset={a.offset}，每页最多 {a.limit} 个")
+    lines = [f"{i:>4}. {count:>7} | {label}" for i, (label, count) in enumerate(page, a.offset + 1)]
+    _print_page(out, lines, a.offset, len(selected), a.limit, "个")
+    return 0
 
 
 def cmd_peek(a):
     out = Out()
-    shown = total = 0
+    page, total = [], 0
     for h in _select(a):
+        if total >= a.offset and len(page) < a.n:
+            page.append(h)
         total += 1
-        if shown < a.n:
-            out(f"[{h['label']}] {_short(h['fp'])}#{h['n']}: {logkit.brief(h['raw'], a.width)}")
-            shown += 1
-    out(f"(共 {total} 条匹配，显示 {shown})")
+    out(f"(共 {total} 条匹配，offset={a.offset}，每页最多 {a.n} 条)")
+    lines = [
+        f"{h['id']} [{h['label']}] {_short(h['fp'])}#{h['n']}: {logkit.brief(h['raw'], a.width)}"
+        for h in page
+    ]
+    _print_page(out, lines, a.offset, total, a.n, "条", "--n")
     return 0
 
 
@@ -397,6 +475,20 @@ def cmd_ids(a):
     out.write_text("\n".join(ids) + ("\n" if ids else ""), encoding="utf-8")
     print(f"{len(ids)} 个 ID → {out}")
     return 0
+
+
+def _nonnegative(value):
+    number = int(value)
+    if number < 0:
+        raise argparse.ArgumentTypeError("必须是非负整数")
+    return number
+
+
+def _positive(value):
+    number = _nonnegative(value)
+    if not number:
+        raise argparse.ArgumentTypeError("必须是正整数")
+    return number
 
 
 def main(argv):
@@ -413,6 +505,10 @@ def main(argv):
     sc.add_argument("scene")
     sc.add_argument("--bare", action="store_true", help="只看完全没有规范字段的事件类")
     sc.add_argument("--width", type=int, default=6, help="每个事件类展示几个未映射字段")
+    sc.add_argument("--source", help="精确来源名，如 ecar 或 zeek:x509")
+    sc.add_argument("--event", help="精确事件名，如 PROCESS/CREATE 或 4688")
+    sc.add_argument("--offset", type=_nonnegative, default=0)
+    sc.add_argument("--limit", type=_positive, default=8)
     sd = sub.add_parser("seed")
     sd.add_argument("scene"); sd.add_argument("answer"); sd.add_argument("--name", default="mine")
     sd.add_argument("--show", type=int, default=6); sd.add_argument("--width", type=int, default=220)
@@ -422,8 +518,17 @@ def main(argv):
         q.add_argument("--label"); q.add_argument("--grep")
         q.add_argument("--n", type=int, default=10); q.add_argument("--width", type=int, default=400)
         q.add_argument("--out")
+        if name == "peek":
+            q.add_argument("--offset", type=_nonnegative, default=0)
+    lb = sub.add_parser("labels")
+    lb.add_argument("scene"); lb.add_argument("rule")
+    lb.add_argument("--label", help="label 名称包含的子串（不区分大小写）")
+    lb.add_argument("--grep", help="匹配 label 名称的正则（不区分大小写）")
+    lb.add_argument("--offset", type=_nonnegative, default=0)
+    lb.add_argument("--limit", type=_positive, default=30)
     a = p.parse_args(argv)
-    return {"run": cmd_run, "novel": cmd_novel, "schema": cmd_schema, "seed": cmd_seed, "peek": cmd_peek, "ids": cmd_ids}[a.cmd](a)
+    return {"run": cmd_run, "novel": cmd_novel, "schema": cmd_schema, "seed": cmd_seed,
+            "peek": cmd_peek, "ids": cmd_ids, "labels": cmd_labels}[a.cmd](a)
 
 
 if __name__ == "__main__":

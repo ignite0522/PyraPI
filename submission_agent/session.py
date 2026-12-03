@@ -454,7 +454,7 @@ class BlackboardAgents:
         (ws / "scenes" / name).mkdir(parents=True)
         (ws / "scenes" / name / "Label_Index.json").symlink_to(Path(index_path).resolve())
         (ws / "scenes" / name / "data").symlink_to(Path(data_dir).resolve())
-        for fname in ("FIELDS.md", "logkit.py", "check.py", "hunt.py"):
+        for fname in ("FIELDS.md", "logkit.py", "check.py", "hunt.py", "complete.py"):
             shutil.copy(WS_ASSETS / fname, ws / fname)
         (ws / "answers").mkdir()
         (ws / "work").mkdir()
