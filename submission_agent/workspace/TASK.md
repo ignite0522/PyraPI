@@ -100,6 +100,7 @@ def match(fp, raw, f):            # f = logkit.fields(fp, raw)，已解析好的
 
 **节奏**：锁定攻击链、收齐记录后**立刻写第一版答案**并 `check.py` 校验（被强制终止时最后一次合法写入就是最终答案，
 没写就是 0 分）；之后再用剩余预算查漏：补漏掉的步骤、删误报、修战术，每次改完都覆盖写答案。
+**每跑完一条规则就检查 `work/REMINDER.txt`**：它出现说明剩余时间不多，立刻把当前已锁定的记录写成答案再校验。
 
 **首版答案有效后，做一次实例级查漏**：
 `python3 complete.py {SCENE} answers/{SCENE}.json --name completion`。

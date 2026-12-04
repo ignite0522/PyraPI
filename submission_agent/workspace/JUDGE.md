@@ -29,7 +29,11 @@ python3 hunt.py seed {SCENE} draft_b.json --name b
 ## 三、合并（同一条链时）
 
 1. **两人都有的记录**：基本可信，保留。
-2. **只在一方的记录：默认保留。** 常见情况是另一方漏收了多源重复（eCAR / Sysmon / Security 4688·4689 / Zeek）
+2. **两人都选的记录也要核实。** 两人都选了不等于正确——实测里 apt29 有 4 条误报就是 A、B 共同选中的。
+   对共同记录至少抽 3 条读原文（`python3 logkit.py record {SCENE} <ID>`），确认它们确实属于攻击链。
+   特别警惕：两人都用了同一个 IOC 关键词（如 `version.dll`、`lina`）去全量搜，可能把系统正常活动一起收进来。
+   发现共同误报就删掉，不要以“两人都选了”为理由保留。
+3. **只在一方的记录：默认保留。** 常见情况是另一方漏收了多源重复（eCAR / Sysmon / Security 4688·4689 / Zeek）
    或登录会话记录（USER_SESSION、4624、syslog session opened）。只有用 `python3 logkit.py record {SCENE} <ID>`
    读过原文、**有明确证据**说明它是与攻击链无关的背景（别的主机/账号、跨多天反复出现的运维）时才删。
    **默认保留只适用于尚未排除的争议证据。** 已确认无关的登录、运维等背景必须删除；不能因为“单条代价小”
@@ -37,7 +41,7 @@ python3 hunt.py seed {SCENE} draft_b.json --name b
    **常见文件名或系统目录也不证明无关。** 不能把同一进程的常规模块整批判为背景：逐条核对稳定实例标识、
    相对启动时间、前后加载/执行动作及跨源对应，判断是否属于已确认攻击步骤的执行过程。
    同 PID 不足以全收，系统 DLL 名称也不足以全删；证据不足时注明不确定，避免误删某步骤的全部记录。
-3. **补漏**：拿 `hunt.py novel {SCENE}` 的线索对照，看有没有两人都漏掉的步骤。
+4. **补漏**：拿 `hunt.py novel {SCENE}` 的线索对照，看有没有两人都漏掉的步骤。
 4. **实例端点查漏**：运行 `python3 complete.py {SCENE} answers/{SCENE}.json --name completion`，
    用 `python3 hunt.py peek {SCENE} completion --n 8` 核实候选，并写定向补充规则。
    同一实例的退出可能晚数小时；优先核对 GUID/objectID，防止 PID 复用。
