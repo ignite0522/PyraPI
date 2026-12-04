@@ -70,15 +70,13 @@ except ValueError:
     CACHE_RATIO = 0.1
 # role, nominal minutes per run, and the money shown to the agent for this run
 PASSES = (
-    {"role": "A", "minutes": 6.5, "money": 0.40},
-    {"role": "B", "minutes": 6.5, "money": 0.40},
-    {"role": "J", "minutes": 4.5, "money": 0.50},
+    {"role": "A", "minutes": 5.5, "money": 0.40},
+    {"role": "B", "minutes": 5.5, "money": 0.40},
+    {"role": "J", "minutes": 7.0, "money": 0.50},
 )
 MIN_RUN_MINUTES = 1.5      # never start a run with less time than this
 MAX_IDS = 400              # same cap the answer sync applies
 TOOL_FILE_LIMIT = 200_000  # bytes; larger files written to shared/tools are not shared
-REMINDER_AT = 0.55         # fraction of the run elapsed before the first-answer reminder
-REMINDER_FILE = "work/REMINDER.txt"
 
 BLACKBOARD_CAP = 10000     # characters kept in the shared blackboard (21 scenes x ~400)
 NOTE_CAP = 400             # characters taken from one scene's notes.md
@@ -220,13 +218,6 @@ def _kill_group(proc):
 
 
 # ----------------------------------------------------------------- answer helpers
-def _ids_of_file(path):
-    try:
-        return _ids_of(json.loads(path.read_text(encoding="utf-8")))
-    except Exception:
-        return []
-
-
 def _ids_of(doc):
     ids = (doc or {}).get("physical_id_set")
     return [i for i in ids if isinstance(i, str) and i.strip()] if isinstance(ids, list) else []
@@ -641,24 +632,10 @@ class BlackboardAgents:
             if live and self.on_answer:
                 self.on_answer(name, answer)
 
-        reminded = False
         tick = 0
         while proc.poll() is None:
             time.sleep(1.0)
             tick += 1
-            # Remind the explorer to publish its first answer before the deadline.
-            if not reminded and role != "J" and time.time() > t0 + minutes * 60.0 * REMINDER_AT:
-                if not _ids_of_file(answer):
-                    try:
-                        (ws / "work").mkdir(exist_ok=True)
-                        (ws / REMINDER_FILE).write_text(
-                            f"剩余时间约 {max(0, (run_deadline - time.time()) / 60.0):.1f} 分钟。"
-                            "立刻写出目前已锁定的记录（answers/<场景>.json），用 check.py 校验，"
-                            "再用剩余时间改进。不要等查完才写。", encoding="utf-8")
-                        print(f"[agent] {tag}: reminder written at {time.time() - t0:.0f}s", file=sys.stderr)
-                    except OSError:
-                        pass
-                reminded = True
             if tick % 5 == 0:
                 kill_stuck_tools(proc.pid, self.tool_timeout)
                 sync()

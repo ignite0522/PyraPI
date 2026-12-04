@@ -73,41 +73,8 @@ def match(fp, raw, f):            # f = logkit.fields(fp, raw)，已解析好的
 | 外联与 C2 | eCAR FLOW、Sysmon 3、Zeek conn/ssl/dns/http/x509：罕见目的 IP/域名、自签名证书 `CN=<IP>`、规律心跳 |
 | Web 入口 | `web_access.log`、Zeek http：罕见 URI/UA、POST 到脚本、异常状态码、webshell 路径 |
 | 文件落地与持久化 | 文件创建在 Temp/AppData/ProgramData/Templates/Startup、`/tmp` 隐藏文件、cron/systemd/服务/注册表 Run 键/计划任务 |
-| 凭据与发现 | **lsass 访问要组合判断**：Sysmon 10 里 `target_image` 含 `lsass.exe`，`granted_access` 为 `0x1010`/`0x1410`/`0x147a`/`0x143a`/`0x1fffff`，且 `call_trace` 含 `ntdll.dll` + `kernelbase.dll`/`kernel32.dll`；Sysmon 8 远程线程的 `target_image` 含 `lsass.exe` 也要查。其他：转储工具、`whoami/net/nltest/ipconfig` 短时间扎堆、4625 登录失败密集（密码喷洒）、4768/4769 Kerberos 异常 |
+| 凭据与发现 | lsass 访问（Sysmon 10）、转储工具、`whoami/net/nltest/ipconfig` 短时间扎堆 |
 | 横向与外泄 | 内网主机间的罕见连接（SMB/WinRM/RDP/SSH）、远程执行、打包压缩、大流量上传 |
-
-**下表是"去哪些地方找"的清单，不是"命中就算攻击"的名单。** 表里的命令（net user、schtasks、sc create、
-runas 等）管理员做运维时也会大量使用——数据里的诱饵链正是这样伪装的。所以命中只是**候选**，必须回到判别表
-（新东西？短时突发？因果链？只在一两台主机/账号？）确认后才进答案；跨多天、多主机反复出现的一律当背景剔除。
-用它来**补查你可能漏掉的维度**（持久化、提权、凭据、横向），不要用它来放宽收录标准：
-
-| 战术 | 事件 ID / 来源 | 命中条件（看 `f` 的字段，不要只搜工具名） |
-|---|---|---|
-| TA0002 执行 | Sysmon 1 / 4688 / eCAR PROCESS/CREATE | `cmd` 含 `-enc`/`-EncodedCommand`/`FromBase64String`/`-w hidden`/`DownloadString`/`IEX`/`Net.WebClient`；或 `image` 是 mshta/wscript/cscript/regsvr32/rundll32/certutil 且 `parent` 异常 |
-| TA0002 WMI 远程执行 | Sysmon 1 | `parent` 含 `wmiprvse.exe` 派生 cmd/powershell/脚本 |
-| TA0003 持久化·计划任务 | 4698/4699/4700/4701/4702、Sysmon 1 | `event` 为计划任务创建/更新/启用；或 `cmd` 含 `schtasks /create`、`New-ScheduledTask`、`Register-ScheduledTask` |
-| TA0003 持久化·服务 | 7045/7040、Sysmon 1 | 服务安装且 `image_path` 在 temp/tmp/用户目录；或 `cmd` 含 `sc create`/`sc config`/`New-Service` |
-| TA0003 持久化·Run键/Winlogon | Sysmon 12/13、eCAR REGISTRY | `reg_key` 含 CurrentVersion-Run、Winlogon-Shell、Winlogon-Userinit、Winlogon-Notify |
-| TA0003 持久化·WMI订阅 | Sysmon 19/20/21 | 事件过滤器/消费者/绑定；`cmd` 含 `__EventFilter`/`CommandLineEventConsumer` |
-| TA0004 提权 | 4672/4673 | 非 SYSTEM/LocalService 账号获得 SeDebugPrivilege/SeTcbPrivilege/SeTakeOwnership 等特权；Token 提升 |
-| TA0005 防御规避·清日志 | 1102/517/104 | 审计日志被清空；`cmd` 含 `wevtutil cl`/`Clear-EventLog`/`Remove-EventLog` |
-| TA0005 防御规避·关防护 | Sysmon 1 | `cmd` 含 `Set-MpPreference -Disable*`、`DisableRealtimeMonitoring`、`Set-ExecutionPolicy bypass` |
-| TA0005 防御规避·侧加载 | Sysmon 7、eCAR MODULE/LOAD | 非系统目录的 DLL 被加载；或系统目录被放入同名 DLL（`file` 路径对比合法路径） |
-| TA0006 凭据·读lsass | Sysmon 10/8 | 见上一行“凭据与发现”的 lsass 组合规则 |
-| TA0006 凭据·注册表密钥 | Sysmon 12/13 | `reg_key` 含 SecurityProviders-WDigest、Control-SecurityProviders、Credential Provider |
-| TA0006 凭据·敏感DLL | Sysmon 7 | `file`(ImageLoaded) 含 samlib.dll/vaultcli.dll/cryptdll.dll/winscard.dll 且 `image` 不是 svchost/logonui |
-| TA0006 凭据·密码喷洒 | 4625 | 同源 IP/工作站对多个账号短时间密集登录失败 |
-| TA0006 凭据·Kerberos | 4768/4769/4771 | 异常加密类型（0x17 RC4）、大量 TGS 请求（Kerberoasting） |
-| TA0007 发现 | Sysmon 1 / 4688 | `cmd` 含 whoami/net user/net group/nltest/systeminfo/ipconfig/tasklist/quser/qwinsta/Get-ADUser/Get-Domain 短时间扎堆 |
-| TA0008 横向·RDP | 终端服务 21/25、4624 类型10 | 源地址是 127.0.0.1（隧道）或公网 IP 的 RDP 登录 |
-| TA0008 横向·管道 | Sysmon 17/18 | 命名管道 PSEXESVC、paexec、remcom、pshost |
-| TA0008 横向·远程账号 | 4648 | 用 -admin 等显式凭据连别的主机（先确认不是运维诱饵） |
-| TA0006 凭据·DCSync | 4662 | `AccessMask` 含目录复制权限（GUID `1131f6aa-...`/`1131f6ad-...`/`89e95b76-...`），非域控账号发起 = 偷整域哈希 |
-| TA0003/4 账号·建用户 | 4720、Sysmon 1 | 创建本地/域用户；或 `cmd` 含 `net user /add`、`New-LocalUser`、`New-ADUser` |
-| TA0003/4 账号·加管理组 | 4728/4732/4756 | 账号被加入 Administrators/Domain Admins/Enterprise Admins 等特权组 |
-| TA0008 横向·WinRM | WinRM 日志、Sysmon 1 | `parent` 含 `wsmprovhost.exe` 派生进程；PowerShell 远程 `Enter-PSSession`/`Invoke-Command -ComputerName` |
-| 时间异常 | 任意登录/进程 | 攻击动作的 `ts` 落在深夜/周末等非办公时段，且该账号平时不在此时活动（结合 novel 的罕见性一起看） |
-
 
 **怎么区分真攻击和"像攻击的诱饵"**（数据里有专门设计的诱饵：管理员用 powershell/runas/dsquery/net 做运维、
 发现类命令、显式凭据登录等，看起来很可疑但不是攻击）。对每条候选链逐项打分，写进 `work/candidates.md`：
@@ -133,7 +100,6 @@ runas 等）管理员做运维时也会大量使用——数据里的诱饵链�
 
 **节奏**：锁定攻击链、收齐记录后**立刻写第一版答案**并 `check.py` 校验（被强制终止时最后一次合法写入就是最终答案，
 没写就是 0 分）；之后再用剩余预算查漏：补漏掉的步骤、删误报、修战术，每次改完都覆盖写答案。
-**每跑完一条规则就检查 `work/REMINDER.txt`**：它出现说明剩余时间不多，立刻把当前已锁定的记录写成答案再校验。
 
 **首版答案有效后，做一次实例级查漏**：
 `python3 complete.py {SCENE} answers/{SCENE}.json --name completion`。
