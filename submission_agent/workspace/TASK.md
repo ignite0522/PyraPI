@@ -73,7 +73,7 @@ def match(fp, raw, f):            # f = logkit.fields(fp, raw)，已解析好的
 | 外联与 C2 | eCAR FLOW、Sysmon 3、Zeek conn/ssl/dns/http/x509：罕见目的 IP/域名、自签名证书 `CN=<IP>`、规律心跳 |
 | Web 入口 | `web_access.log`、Zeek http：罕见 URI/UA、POST 到脚本、异常状态码、webshell 路径 |
 | 文件落地与持久化 | 文件创建在 Temp/AppData/ProgramData/Templates/Startup、`/tmp` 隐藏文件、cron/systemd/服务/注册表 Run 键/计划任务 |
-| 凭据与发现 | lsass 访问（Sysmon 10）、转储工具、`whoami/net/nltest/ipconfig` 短时间扎堆 |
+| 凭据与发现 | **lsass 访问要组合判断**：Sysmon 10 里 `target_image` 含 `lsass.exe`，`granted_access` 为 `0x1010`/`0x1410`/`0x147a`/`0x143a`/`0x1fffff`，且 `call_trace` 含 `ntdll.dll` + `kernelbase.dll`/`kernel32.dll`；Sysmon 8 远程线程的 `target_image` 含 `lsass.exe` 也要查。其他：转储工具、`whoami/net/nltest/ipconfig` 短时间扎堆、4625 登录失败密集（密码喷洒）、4768/4769 Kerberos 异常 |
 | 横向与外泄 | 内网主机间的罕见连接（SMB/WinRM/RDP/SSH）、远程执行、打包压缩、大流量上传 |
 
 **怎么区分真攻击和"像攻击的诱饵"**（数据里有专门设计的诱饵：管理员用 powershell/runas/dsquery/net 做运维、
