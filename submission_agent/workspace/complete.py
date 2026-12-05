@@ -47,6 +47,47 @@ LOGIN_TYPES = {
 }
 
 
+_PRIVATE_IP = re.compile(
+    r"^(?:10\.|127\.|169\.254\.|0\.|255\.|192\.168\.|"
+    r"172\.(?:1[6-9]|2\d|3[01])\.|::1$|fe80|fc|fd)", re.I,
+)
+# A filename on this many hosts is shared infrastructure, not an attacker artifact.
+CROSS_HOST_FILE_MAX_HOSTS = 5
+# attacker-brought files live OUTSIDE these OS locations; a shared name whose
+# selected occurrence sits in a system dir is just a normal system binary.
+_SYSTEM_PATH = re.compile(
+    r"(?:^|[\\/])(?:windows|winnt)[\\/]"
+    r"|[\\/]program files(?: \(x86\))?[\\/]"
+    r"|^/(?:usr/(?:bin|sbin|lib|lib64|libexec)|bin|sbin|lib|lib64)/",
+    re.IGNORECASE,
+)
+CROSS_HOST_PER_REASON = 60
+
+
+def _ext_addr(value):
+    v = str(value or "").strip().strip("[]").casefold()
+    if not v or v in ("-", "::", "0.0.0.0") or _PRIVATE_IP.match(v):
+        return ""
+    # keep IPv4/IPv6 literals and DNS names; drop internal-looking single labels
+    if re.search(r"[a-z]", v) and "." not in v:
+        return ""
+    return v
+
+
+def _basename(value):
+    v = str(value or "").strip().strip('"').replace("\\", "/")
+    name = v.split("/")[-1].casefold()
+    return name if "." in name and len(name) >= 5 else ""
+
+
+def _nonsystem_basename(value):
+    """basename only when the full path is NOT under an OS directory."""
+    raw = str(value or "").strip().strip('"')
+    if not raw or _SYSTEM_PATH.search(raw) or _SYSTEM_PATH.search(raw.replace("\\", "/")):
+        return ""
+    return _basename(value)
+
+
 def _number(value):
     try:
         return int(value, 16) if str(value).lower().startswith("0x") else int(value)
@@ -332,7 +373,76 @@ def _login_edges(nodes, graph):
         )
 
 
-def collect_candidates(scene, selected_ids, max_candidates=DEFAULT_LIMIT):
+def _cross_host_candidates(scene, index, selected, anchor_hosts, raw_selected):
+    """Records on OTHER hosts that carry an artifact the attacker already brought:
+    the same external C2 address / domain / cert, or the same (non-ubiquitous)
+    filename. Internal lateral movement and system tools never match by design."""
+    ips, names, files = set(), set(), set()
+    for rid, raw in raw_selected.items():
+        entry = index[rid]
+        f = logkit.fields(entry["filepath"], raw)
+        for key in ("dst_ip", "src_ip"):
+            a = _ext_addr(f.get(key))
+            if a:
+                ips.add(a)
+        for key in ("sni", "query", "cert_issuer", "fingerprint"):
+            a = _ext_addr(f.get(key))
+            if a and (key == "fingerprint" or "." in a or ":" in a):
+                names.add(a)
+        for key in ("file", "image"):
+            b = _nonsystem_basename(f.get(key))
+            if b:
+                files.add(b)
+    if not (ips or names or files):
+        return []
+    # count hosts per filename scene-wide; drop ubiquitous (shared software) names
+    file_hosts = defaultdict(set)
+    if files:
+        for fp in logkit.files(scene):
+            for rid, _n, raw in logkit.iter_records(scene, fp):
+                f = logkit.fields(fp, raw)
+                for key in ("file", "image"):
+                    b = _nonsystem_basename(f.get(key))
+                    if b in files:
+                        file_hosts[b].add(_host(fp, f))
+        files = {b for b in files if 2 <= len(file_hosts[b]) <= CROSS_HOST_FILE_MAX_HOSTS}
+    out, counts = [], Counter()
+    for fp in logkit.files(scene):
+        host = _host(fp, {})
+        if host in anchor_hosts:
+            continue
+        for rid, number, raw in logkit.iter_records(scene, fp):
+            if rid in selected:
+                continue
+            f = logkit.fields(fp, raw)
+            reason = ioc = None
+            for key in ("dst_ip", "src_ip"):
+                a = _ext_addr(f.get(key))
+                if a in ips:
+                    reason, ioc = "cross_host_c2", a; break
+            if not reason:
+                for key in ("sni", "query", "cert_issuer", "fingerprint"):
+                    a = _ext_addr(f.get(key))
+                    if a in names:
+                        reason, ioc = "cross_host_infra", a; break
+            if not reason and files:
+                for key in ("file", "image"):
+                    if _nonsystem_basename(f.get(key)) in files:
+                        reason, ioc = "cross_host_file", _nonsystem_basename(f.get(key)); break
+            if not reason or counts[reason] >= CROSS_HOST_PER_REASON:
+                continue
+            counts[reason] += 1
+            out.append({
+                "id": rid, "fp": fp, "n": number, "raw": raw,
+                "src": f.get("src"), "event": str(f.get("event", "")),
+                "host": host, "ts": _time(f.get("ts")),
+                "label": "completion/" + reason, "reason": reason,
+                "anchor_id": None, "via_id": None, "ioc": ioc,
+            })
+    return out
+
+
+def collect_candidates(scene, selected_ids, max_candidates=DEFAULT_LIMIT, cross_host=False):
     """Return (bounded hunt-compatible candidates, bounded diagnostic report)."""
     if not isinstance(selected_ids, list) or any(not isinstance(rid, str) for rid in selected_ids):
         raise ValueError("physical_id_set must be a list of strings")
@@ -394,6 +504,12 @@ def collect_candidates(scene, selected_ids, max_candidates=DEFAULT_LIMIT):
             **node, "label": "completion/" + reason,
             "reason": reason, "anchor_id": anchor, "via_id": via,
         })
+    if cross_host:
+        seen = {c["id"] for c in candidates}
+        for extra in _cross_host_candidates(scene, index, selected, hosts, raw_selected):
+            if extra["id"] not in seen:
+                seen.add(extra["id"])
+                candidates.append(extra)
     candidates.sort(key=lambda node: (node["host"], node["ts"], node["src"], node["id"]))
     total = len(candidates)
     report = {
@@ -433,6 +549,8 @@ def main(argv=None):
     parser.add_argument("answer")
     parser.add_argument("--name", default="completion")
     parser.add_argument("--max-candidates", type=int, default=DEFAULT_LIMIT)
+    parser.add_argument("--cross-host", action="store_true",
+                        help="also surface other hosts carrying the same C2/domain/cert/filename")
     args = parser.parse_args(argv)
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,79}", args.name):
         parser.error("--name must be a single filename component of up to 80 characters")
@@ -450,7 +568,7 @@ def main(argv=None):
         payload = json.loads(answer.read_text(encoding="utf-8"))
         if not isinstance(payload, dict) or "physical_id_set" not in payload:
             raise ValueError("answer must contain physical_id_set")
-        candidates, report = collect_candidates(args.scene, payload["physical_id_set"], args.max_candidates)
+        candidates, report = collect_candidates(args.scene, payload["physical_id_set"], args.max_candidates, args.cross_host)
     except (OSError, ValueError, KeyError) as exc:
         parser.error(str(exc))
     report["hits_file"] = str(hits)

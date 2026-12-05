@@ -123,8 +123,75 @@ def judge_thinking_for(model):
     return thinking_for(model)
 
 
-def find_pi():
-    for cand in (os.environ.get("PI_BIN"), shutil.which("pi"), "/usr/local/bin/pi"):
+def _answer_state(path, max_ids=MAX_IDS):
+    """Cheap schema check of an answer file: ok / warn / invalid / missing."""
+    p = Path(path)
+    if not p.exists():
+        return "missing", []
+    try:
+        doc = json.loads(p.read_text(encoding="utf-8"))
+    except Exception as exc:
+        return "invalid", [f"unreadable: {exc}"]
+    if not isinstance(doc, dict) or set(doc) != {"ta_physical_ids", "physical_id_set"}:
+        return "invalid", ["top-level keys"]
+    ids, ta = doc.get("physical_id_set"), doc.get("ta_physical_ids")
+    if not isinstance(ids, list) or not isinstance(ta, dict):
+        return "invalid", ["types"]
+    idset = {i for i in ids if isinstance(i, str) and i.strip()}
+    if not idset or len(idset) > max_ids:
+        return "invalid", ["ids"]
+    for tactic, values in ta.items():
+        if not isinstance(tactic, str) or not re.fullmatch(r"TA\d{4}", tactic):
+            return "invalid", ["tactic key"]
+        seq = values if isinstance(values, list) else [values]
+        if not seq or any(not isinstance(v, str) or not v.strip() for v in seq):
+            return "invalid", ["tactic values"]
+    return "ok", []
+
+
+def plan_write_phase(stop, state, minutes, write_min, left_minutes, missing=False):
+    """Decide whether the forced "stop collecting, write now" pass runs.
+
+    stop:          why the collection pass ended (None = it finished on its own)
+    state:         _answer_state() of the answer file after collection
+    minutes:       this run's own budget (already scaled by the scheduler)
+    write_min:     configured write budget (PI_WRITE_MIN)
+    left_minutes:  time left before the global deadline
+    missing:       a required note (candidates.md / verdict.md) was never written
+
+    Returns (run_write, budget_minutes, reason).
+    """
+    if write_min <= 0:
+        return False, 0.0, "disabled"
+    if not missing and stop is None and state in ("ok", "warn"):
+        return False, 0.0, "answer already valid"
+    budget = min(write_min, max(0.0, minutes - 0.5))
+    if budget < 0.3:          # less than ~18 seconds is not a usable write pass
+        return False, 0.0, "no budget"
+    if left_minutes < 0.6:
+        return False, 0.0, "no time left"
+    return True, min(budget, left_minutes), "forced" if not missing else "forced (missing note)"
+
+
+def settle_write_phase(path, backup):
+    """After the forced write: keep the new answer if valid, else restore the backup.
+
+    Returns (state_after, restored).
+    """
+    state, _ = _answer_state(path)
+    if state in ("ok", "warn"):
+        if backup is not None and Path(backup).exists():
+            Path(backup).unlink()
+        return state, False
+    if backup is not None and Path(backup).exists():
+        shutil.copy2(backup, path)
+        Path(backup).unlink()
+        return state, True
+    return state, False
+
+
+def find_opencode():
+    for cand in (os.environ.get("OPENCODE_BIN"), shutil.which("opencode"), "/usr/local/bin/opencode"):
         if cand and Path(cand).exists():
             return cand
     return None
@@ -352,7 +419,7 @@ class BlackboardAgents:
         self.workers = max(1, workers)
         self.tool_timeout = tool_timeout
         self.on_answer = on_answer
-        self.pi_bin = find_pi()
+        self.agent_bin = find_opencode()
         self.cost = 0.0
         self.tokens_in = 0
         self.tokens_cache = 0
@@ -372,7 +439,7 @@ class BlackboardAgents:
         self.results = {}
 
     def available(self):
-        return bool(self.pi_bin and self.base_url and self.api_key and self.model)
+        return bool(self.agent_bin and self.base_url and self.api_key and self.model)
 
     # ------------------------------------------------------------ shared state
     def prepare(self, n_scenes):
@@ -493,6 +560,9 @@ class BlackboardAgents:
                 rules = self.root / f"ws-{slug}-{tag.upper()}" / "work" / "rules"
                 if rules.is_dir():
                     shutil.copytree(rules, ws / "work" / f"rules_{tag}")
+                candidates = self.root / f"ws-{slug}-{tag.upper()}" / "work" / "candidates.md"
+                if candidates.is_file():
+                    shutil.copy2(candidates, ws / f"candidates_{tag}.md")
             (ws / "compare.md").write_text(self.reports.get(name, ""), encoding="utf-8")
             seed = self.fallback.get(name)
             if seed:
@@ -501,14 +571,26 @@ class BlackboardAgents:
                                                              encoding="utf-8")
         agent_dir = ws / ".agent"
         agent_dir.mkdir()
-        entry = {"id": self.model, "name": self.model, "reasoning": self.thinking != "off",
-                 "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0},
-                 "contextWindow": 200000, "maxTokens": 16000}
-        doc = {"providers": {PROVIDER_ID: {
-            "name": "Contest Gateway", "baseUrl": self.base_url,
-            "apiKey": "$OPENAI_API_KEY", "api": "openai-completions", "models": [entry]}}}
-        (agent_dir / "models.json").write_text(json.dumps(doc), encoding="utf-8")
+        warm = Path(os.environ.get("OPENCODE_PREWARMED_HOME", "/opt/opencode-home"))
+        if warm.is_dir():
+            # no network in the contest container: reuse the provider packages/ripgrep baked at build
+            for sub in (".config", ".cache"):
+                src = warm / sub
+                if src.is_dir():
+                    shutil.copytree(src, agent_dir / sub, symlinks=True, dirs_exist_ok=True)
         return ws, agent_dir
+
+    def _agent_config(self):
+        """opencode config injected through OPENCODE_CONFIG_CONTENT (no file, no hardcoded host)."""
+        return {
+            "$schema": "https://opencode.ai/config.json",
+            "provider": {PROVIDER_ID: {
+                "npm": "@ai-sdk/openai-compatible", "name": "Contest Gateway",
+                "options": {"baseURL": self.base_url, "apiKey": self.api_key},
+                "models": {self.model: {"name": self.model}},
+            }},
+            "autoupdate": False,
+        }
 
     def _render(self, name, minutes, money, template, judge=False):
         pin, pout = price_for(self.model)
@@ -544,7 +626,8 @@ class BlackboardAgents:
                     "列出至少 2 条候选链用判别表比较，再决定攻击链。")
         if not has_drafts:
             return f"请完成场景 {name}（前两轮没有产出可用答案）：" + budget + explore
-        return (f"请裁决场景 {name}：先读 TASK.md、JUDGE.md、compare.md、shared/BLACKBOARD.md。"
+        return (f"请裁决场景 {name}：先读 TASK.md、JUDGE.md、compare.md、candidates_a.md、"
+                f"candidates_b.md、shared/BLACKBOARD.md。"
                 f"draft_a.json / draft_b.json 是两位分析员互不知情、各自独立给出的答案（没有标准答案）；"
                 f"answers/{name}.json 里已放好物理并集与保底战术前三。按 JUDGE.md 核实、取舍，"
                 f"用 answer.py 清单明确增删（每次写入都必须是完整答案，check.py 校验），"
@@ -560,15 +643,19 @@ class BlackboardAgents:
                 ev = json.loads(line)
             except Exception:
                 continue
-            if ev.get("type") != "message_end":
+            part = ev.get("part") or {}
+            etype = ev.get("type") or part.get("type")
+            if etype == "text":
+                text = str(part.get("text") or "")
+                if text.startswith("API Error"):
+                    self.last_error = text
                 continue
-            msg = ev.get("message") or {}
-            if msg.get("role") != "assistant":
+            if etype != "step_finish":
                 continue
-            u = msg.get("usage") or ev.get("usage") or {}
-            cache = int(u.get("cacheRead") or 0)
-            tin = int(u.get("input") or 0) + cache + int(u.get("cacheWrite") or 0)
-            tout = int(u.get("output") or 0)
+            log = part.get("tokens") or {}
+            cache = int((log.get("cache") or {}).get("read") or 0)
+            tin = int(log.get("input") or 0) + cache
+            tout = int(log.get("output") or 0) + int(log.get("reasoning") or 0)
             # cache hits are billed at CACHE_PRICE_RATIO x the input price (DeepSeek-style ~0.1)
             c = ((tin - cache) * pin_price + cache * pin_price * CACHE_RATIO
                  + tout * pout_price) / 1_000_000.0
@@ -603,26 +690,16 @@ class BlackboardAgents:
         env = dict(os.environ)
         env.pop("ANSWER_PATH", None)
         env.pop("DATA_PATH", None)
-        env["PI_CODING_AGENT_DIR"] = str(agent_dir)
         env["HOME"] = str(agent_dir)
         env["PYRAPI_WS"] = str(ws)
         env["OPENAI_API_KEY"] = self.api_key
+        env["OPENCODE_CONFIG_CONTENT"] = json.dumps(self._agent_config(), ensure_ascii=False)
+        env["OPENCODE_DISABLE_AUTOUPDATE"] = "1"
         thinking = self.judge_thinking if has_drafts else self.explorer_thinking
-        cmd = [self.pi_bin, "--print", "--mode", "json", "--no-session", "--approve",
-               "--no-extensions", "--no-skills", "--no-prompt-templates",
-               "--no-context-files", "--no-mcp",
-               "--tools", "read,bash,write,grep,find,ls,edit",
-               "--system-prompt", SYSTEM_PROMPT,
-               "--provider", PROVIDER_ID, "--model", self.model,
-               "--thinking", thinking, "--", self._prompt(name, role, minutes, has_drafts)]
+        prompt = SYSTEM_PROMPT + "\n\n" + self._prompt(name, role, minutes, has_drafts)
+        cmd = [self.agent_bin, "run", "--format", "json", "--auto",
+               "-m", f"{PROVIDER_ID}/{self.model}", prompt]
         t0 = time.time()
-        run_deadline = min(self.deadline, t0 + minutes * 60.0)
-        proc = subprocess.Popen(cmd, cwd=str(ws), env=env, stdin=subprocess.DEVNULL,
-                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                                start_new_session=True)
-        reader = threading.Thread(target=self._consume, args=(proc.stdout, run_cost), daemon=True)
-        reader.start()
-        stop = None
         answer = ws / "answers" / f"{name}.json"
         # explorer A and the judge publish as they go; explorer B only feeds the fallback,
         # so a weaker B can never overwrite A on its own
@@ -632,22 +709,71 @@ class BlackboardAgents:
             if live and self.on_answer:
                 self.on_answer(name, answer)
 
-        tick = 0
-        while proc.poll() is None:
-            time.sleep(1.0)
-            tick += 1
-            if tick % 5 == 0:
-                kill_stuck_tools(proc.pid, self.tool_timeout)
+        def _session_run(run_cmd, deadline):
+            """Spawn the agent, stream its events, kill it at the deadline."""
+            proc = subprocess.Popen(run_cmd, cwd=str(ws), env=env, stdin=subprocess.DEVNULL,
+                                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                    start_new_session=True)
+            reader = threading.Thread(target=self._consume, args=(proc.stdout, run_cost), daemon=True)
+            reader.start()
+            why = None
+            tick = 0
+            while proc.poll() is None:
+                time.sleep(1.0)
+                tick += 1
+                if tick % 5 == 0:
+                    kill_stuck_tools(proc.pid, self.tool_timeout)
+                    sync()
+                if time.time() > deadline:
+                    why = "time"
+                elif self.cost >= self.budget:
+                    why = "total budget"
+                if why:
+                    _kill_group(proc)
+                    break
+            proc.wait()
+            reader.join(timeout=5)
+            return why
+
+        write_min = float(os.environ.get("PI_WRITE_MIN", "1.5"))
+        write_budget = min(write_min, max(0.0, minutes - 0.5)) if write_min > 0 else 0.0
+        collect_deadline = min(self.deadline, t0 + max(0.5, minutes - write_budget) * 60.0)
+        stop = _session_run(cmd, collect_deadline)
+        if write_min > 0:
+            state, _why = _answer_state(answer)
+            required_missing = (
+                not (ws / "work" / "verdict.md").exists() if role == "J"
+                else not (ws / "work" / "candidates.md").exists()
+            )
+            run_write, write_budget, reason = plan_write_phase(
+                stop, state, minutes, write_min, (self.deadline - time.time()) / 60.0,
+                missing=required_missing)
+            if not run_write:
+                print(f"[agent] {tag} write phase skipped: {reason}", file=sys.stderr)
+            else:
+                backup = None
+                if state in ("ok", "warn"):
+                    backup = answer.with_suffix(".json.bak")
+                    shutil.copy2(answer, backup)
+                write_prompt = (f"时间到，停止收集，不要再调查。现在一次性写完（多个文件可以并行写）："
+                                f"1) answers/{name}.json：用 notes.md、work/candidates.md、work/hits 构建，"
+                                f"用 answer.py 清单写入并 check.py 校验；"
+                                f"2) work/candidates.md：给每个战术补上「标签理由」（行为是什么 → 为什么属于该战术）"
+                                f"和「证据理由」（为什么选这条记录 → 记录里哪个字段体现该行为），"
+                                f"写不出理由的战术从答案里删掉；"
+                                f"3) notes.md：重写成 4 行摘要（攻击/有效/诱饵/教训）。"
+                                + ("4) work/verdict.md：写清 A/B 谁对谁错、各自的理由，"
+                                   "以及你最终保留/删除了哪些记录和战术。" if role == "J" else "")
+                                + "没有把握的记录不要硬凑。写完立即结束。")
+                write_cmd = [self.agent_bin, "run", "--format", "json", "--auto", "--continue",
+                             "-m", f"{PROVIDER_ID}/{self.model}", write_prompt]
+                write_deadline = min(self.deadline, time.time() + write_budget * 60.0)
+                stop = _session_run(write_cmd, write_deadline) or stop
+                state_after, restored = settle_write_phase(answer, backup)
+                if restored:
+                    print(f"[agent] {tag} write phase invalid ({state_after}); restored previous answer",
+                          file=sys.stderr)
                 sync()
-            if time.time() > run_deadline:
-                stop = "time"
-            elif self.cost >= self.budget:
-                stop = "total budget"
-            if stop:
-                _kill_group(proc)
-                break
-        proc.wait()
-        reader.join(timeout=5)
         sync()
         notes = ""
         try:
@@ -655,6 +781,7 @@ class BlackboardAgents:
         except Exception:
             pass
         size = 0
+        doc = None
         try:
             doc = json.loads(answer.read_text(encoding="utf-8"))
             if _ids_of(doc):
@@ -663,6 +790,16 @@ class BlackboardAgents:
                     self.drafts[(name, role)] = doc
         except Exception:
             pass
+        if role == "J":
+            seed = self.fallback.get(name) or {}
+            seed_ids, cur_ids = set(_ids_of(seed)), set(_ids_of(doc or {}))
+            added, removed = cur_ids - seed_ids, seed_ids - cur_ids
+            seed_ta, cur_ta = sorted(_ta_of(seed)), sorted(_ta_of(doc or {}))
+            if not added and not removed and seed_ta == cur_ta:
+                print(f"[agent] {tag} J answer unchanged from seed (verdict not landed)", file=sys.stderr)
+            else:
+                print(f"[agent] {tag} J answer vs seed: +{len(added)} -{len(removed)} "
+                      f"| tactics {seed_ta} -> {cur_ta}", file=sys.stderr)
         self._append_blackboard(name, notes)
         self._harvest_tools(ws, name, snapshot)
         shutil.rmtree(ws / "work" / "hits", ignore_errors=True)   # big; nobody needs them later
@@ -726,5 +863,7 @@ class BlackboardAgents:
                 list(pool.map(work, scenarios))
 
     def cleanup(self):
-        if self.root:
+        if self.root and not os.environ.get("PI_KEEP_WORK"):
             shutil.rmtree(self.root, ignore_errors=True)
+        elif self.root:
+            print(f"[session] work kept at {self.root}", file=sys.stderr)
