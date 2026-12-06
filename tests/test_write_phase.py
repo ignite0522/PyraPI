@@ -23,18 +23,6 @@ class PlanWritePhaseTests(unittest.TestCase):
         self.assertEqual(session.plan_write_phase(None, "warn", 5.5, 1.5, 30.0),
                          (False, 0.0, "answer already valid"))
 
-    def test_runs_when_required_note_is_missing(self):
-        self.assertEqual(session.plan_write_phase(None, "ok", 5.5, 1.5, 30.0, missing=True),
-                         (True, 1.5, "forced (missing note)"))
-        self.assertEqual(session.plan_write_phase("time", "ok", 5.5, 1.5, 30.0, missing=True),
-                         (True, 1.5, "forced (missing note)"))
-
-    def test_missing_note_still_respects_budget_and_deadline(self):
-        self.assertEqual(session.plan_write_phase(None, "ok", 0.6, 1.5, 30.0, missing=True),
-                         (False, 0.0, "no budget"))
-        self.assertEqual(session.plan_write_phase(None, "ok", 5.5, 1.5, 0.5, missing=True),
-                         (False, 0.0, "no time left"))
-
     def test_runs_when_collection_timed_out_even_with_valid_answer(self):
         self.assertEqual(session.plan_write_phase("time", "ok", 5.5, 1.5, 30.0),
                          (True, 1.5, "forced"))

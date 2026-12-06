@@ -21,3 +21,9 @@ Dockerfile.debug
 # local-only docs (AGENTS.md contains API keys)
 AGENTS.md
 比赛题目.md
+
+# local scratch
+*.bak
+*.tmp
+*.orig
+*.rej
